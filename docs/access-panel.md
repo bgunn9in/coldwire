@@ -71,7 +71,7 @@ Run the same launcher again to open the panel.
 | `11 Create backup` | Reads both nodes over administrative SSH and saves an encrypted copy with the operator folder. |
 | `12 Update split-tunneling lists` | Writes the standard exclusion lists locally. Option 3 also checks for dedicated CDN addresses. Available before installation, with no SSH credentials required. |
 
-In **12**, choose a data source and optionally give the panel a folder of earlier lists for comparison. The panel prints the path to both new JSON files. Import the list you want in AmneziaVPN. [Split-tunneling guide](lists.md)
+In **12**, choose a data source. To compare results, enter the folder with your previous lists. Option **3** writes `ru-services-cdn.amnezia.json` alongside the two standard files when at least one verified address still matches DNS. The panel prints the output folder. Import the file you need in COLDWIRE or AmneziaVPN. [Split-tunneling guide](lists.md)
 
 Give each device a unique name. Use the same user name for several devices when you want to manage them together. To rotate a device key, add a replacement, test its profile, then revoke the old device. Send users only their own device profiles. The operator folder also holds administrative keys and pinned SSH host keys.
 
