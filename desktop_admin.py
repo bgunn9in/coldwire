@@ -48,6 +48,20 @@ PAGE_HINTS = {
 DEVICE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,47}')
 VPN_FILES = [('Профиль VPN', '*.vpn')]
 BACKUP_FILES = [('Резервная копия COLDWIRE', '*.cwbackup')]
+INSTALL_STEPS = {
+    'ssh': 'Проверка SSH',
+    'prepare': 'Подготовка узлов',
+    'exit': 'AmneziaWG на B',
+    'relay': 'Реле на A',
+    'access': 'Брандмауэр и SPA',
+    'verify': 'Проверка SSH и VPN',
+}
+TCP_STATES = {
+    'reachable': 'Доступен',
+    'refused': 'Соединение отклонено',
+    'timeout': 'Нет ответа',
+    'network_error': 'Ошибка сети',
+}
 
 
 class Canceled(Exception):
@@ -133,6 +147,7 @@ class Admin:
         self.theme()
         self.notice = tk.StringVar(value='Готово')
         self.context = tk.StringVar(value='')
+        self.install_started = None
         self.build()
         try:
             if regular(self.prefs_path):
@@ -169,6 +184,11 @@ class Admin:
         style.configure('Surface.Muted.TLabel', background=c.surface)
         style.configure('Title.TLabel', font=('TkDefaultFont', 19, 'bold'))
         style.configure('Status.TLabel', background=c.surface, foreground=c.green)
+        style.configure('Install.Horizontal.TProgressbar', background=c.highlight, troughcolor=c.edge,
+                        bordercolor=c.edge, lightcolor=c.highlight, darkcolor=c.highlight)
+        style.configure('TNotebook', background=c.canvas, bordercolor=c.edge)
+        style.map('TNotebook.Tab', foreground=[('selected', ON_HIGHLIGHT)],
+                  background=[('selected', c.highlight), ('active', c.hover)])
         style.configure('Tooltip.TLabel', background=c.surface, bordercolor=c.blue, foreground=c.text)
         style.configure('TButton', background=c.surface, bordercolor=c.edge, lightcolor=c.edge,
                         darkcolor=c.edge, focuscolor=c.blue, focussolid=True, padding=(9, 6), anchor='center')
@@ -251,14 +271,80 @@ class Admin:
             self.navigation[name] = button
         self.content = ttk.Frame(body, padding=(21, 17))
         self.content.pack(side='left', fill='both', expand=True)
-        status = ttk.Frame(self.root, style='Surface.TFrame', padding=(15, 7))
-        status.pack(fill='x')
-        notice = ttk.Label(status, textvariable=self.notice, style='Status.TLabel')
+        self.status = ttk.Frame(self.root, style='Surface.TFrame', padding=(15, 7))
+        self.status.pack(fill='x')
+        notice = ttk.Label(self.status, textvariable=self.notice, style='Status.TLabel')
         self.tips.attach(notice, 'Текущая операция или результат последнего действия. Подробности есть в журнале.')
         notice.pack(side='left')
-        context = ttk.Label(status, textvariable=self.context, style='Surface.Muted.TLabel')
+        context = ttk.Label(self.status, textvariable=self.context, style='Surface.Muted.TLabel')
         self.tips.attach(context, 'Активная папка оператора. Путь и выбор другой папки доступны в настройках.')
         context.pack(side='right')
+
+        self.install_panel = ttk.Frame(self.root, style='Surface.TFrame', padding=(15, 7))
+        header = ttk.Frame(self.install_panel, style='Surface.TFrame')
+        header.pack(fill='x')
+        self.install_label = ttk.Label(header, style='Status.TLabel')
+        self.install_label.pack(side='left')
+        self.install_dismiss = ttk.Button(header, text='Скрыть', command=self.install_panel.pack_forget)
+        self.install_dismiss.pack(side='right')
+        ttk.Button(header, text='Журнал', command=lambda: self.show('log')).pack(side='right', padx=6)
+        bars = ttk.Frame(self.install_panel, style='Surface.TFrame')
+        bars.pack(fill='x', pady=(3, 5))
+        self.install_total = ttk.Progressbar(bars, maximum=len(INSTALL_STEPS), style='Install.Horizontal.TProgressbar')
+        self.install_total.pack(side='left', fill='x', expand=True)
+        self.install_activity = ttk.Progressbar(bars, mode='indeterminate', length=64,
+                                                style='Install.Horizontal.TProgressbar')
+        self.install_activity.pack(side='left', padx=(6, 0))
+        steps = ttk.Frame(self.install_panel, style='Surface.TFrame')
+        steps.pack(fill='x')
+        self.install_steps = []
+        for index, title in enumerate(INSTALL_STEPS.values()):
+            label = ttk.Label(steps, text=title, style='Surface.Muted.TLabel')
+            label.grid(row=index // 3, column=index % 3, sticky='w', padx=(0, 20))
+            self.install_steps.append(label)
+
+    def report_install(self, phase, detail='', *, waiting=False):
+        self.events.put(('install', (phase, detail, waiting)))
+
+    def show_install_progress(self, phase, detail, waiting):
+        index = tuple(INSTALL_STEPS).index(phase)
+        new_phase = self.install_started is None or self.install_index != index
+        if self.install_started is None:
+            self.install_panel.pack(fill='x', before=self.status)
+            self.install_dismiss.state(['disabled'])
+        if new_phase:
+            self.install_started = time.monotonic()
+        self.install_index = index
+        self.install_text = f'Этап {index + 1} из {len(INSTALL_STEPS)} · {detail or INSTALL_STEPS[phase]}'
+        self.install_total['value'] = index
+        for step, (label, title) in enumerate(zip(self.install_steps, INSTALL_STEPS.values())):
+            marker = '✓' if step < index else '•' if step == index else '○'
+            label['text'] = f'{marker} {title}'
+        self.install_activity.stop()
+        if not waiting:
+            self.install_activity.start(65)
+        self.refresh_install_clock()
+        self.record(self.install_text)
+
+    def refresh_install_clock(self):
+        if self.install_started is not None:
+            minutes, seconds = divmod(int(time.monotonic() - self.install_started), 60)
+            text = f'{self.install_text} · {minutes:02d}:{seconds:02d}'
+            if self.install_label['text'] != text:
+                self.install_label['text'] = text
+
+    def finish_install_progress(self, outcome):
+        if self.install_started is None:
+            return
+        self.install_started = None
+        self.install_activity.stop()
+        self.install_dismiss.state(['!disabled'])
+        phase = tuple(INSTALL_STEPS.values())[self.install_index]
+        if outcome == 'Готово':
+            self.install_total['value'] = len(INSTALL_STEPS)
+            for label, title in zip(self.install_steps, INSTALL_STEPS.values()):
+                label['text'] = f'✓ {title}'
+        self.install_label['text'] = f'{outcome} · {phase}'
 
     def record(self, message):
         self.log.append(f'{datetime.now():%H:%M:%S}  {message}')
@@ -319,8 +405,8 @@ class Admin:
         frame.pack(fill='x', pady=3)
         return frame
 
-    def table(self, columns, hint):
-        frame = ttk.Frame(self.content)
+    def table(self, columns, hint, *, parent=None):
+        frame = ttk.Frame(self.content if parent is None else parent)
         frame.pack(fill='both', expand=True, pady=(8, 2))
         tree = ttk.Treeview(frame, columns=tuple(k for k, _, _ in columns), show='headings', selectmode='browse')
         scrollbar = ttk.Scrollbar(frame, orient='vertical', command=tree.yview)
@@ -423,6 +509,9 @@ class Admin:
                 if kind == 'log':
                     self.record(value)
                     continue
+                if kind == 'install':
+                    self.show_install_progress(*value)
+                    continue
                 if kind == 'theme':
                     self.apply_theme(value)
                     self.root.after(3000, self.poll_theme)
@@ -430,12 +519,15 @@ class Admin:
                 self.running = False
                 if kind == 'error':
                     if isinstance(value, Canceled):
+                        self.finish_install_progress('Отменено')
                         self.notice.set('Отменено')
                     else:
+                        self.finish_install_progress('Ошибка')
                         self.failure(value)
                     self.show(self.page)
                     continue
                 label, done, result = value
+                self.finish_install_progress('Готово')
                 self.notice.set('Готово: ' + label)
                 self.record('Завершено: ' + label)
                 if done:
@@ -443,6 +535,7 @@ class Admin:
                 self.show(self.page)
         except Empty:
             pass
+        self.refresh_install_clock()
         self.root.after(40, self.drain)
 
     def close(self):
@@ -473,6 +566,8 @@ class Admin:
         actions = self.row()
         self.button(actions, 'Проверить узлы', self.refresh_status, 'Primary.TButton',
                     hint='Обновить состояние SSH и брандмауэра на A и B.')
+        self.button(actions, 'Проверить порты…', self.check_ports,
+                    hint='Посмотреть сокеты и UDP-проброс на узлах. Проверить доступность выбранных TCP-портов.')
         self.button(actions, 'SSH на A', lambda: self.ssh('entry'),
                     hint='Открыть терминал на входном узле A с ключом оператора.')
         self.button(actions, 'SSH на B', lambda: self.ssh('exit'),
@@ -532,12 +627,15 @@ class Admin:
         if any(not value for value in values.values()):
             raise ValueError('Заполните адрес, логин и пароль для обоих серверов.')
         folder = self.new_folder('Где сохранить папку оператора', 'coldwire-operator')
-        args = argparse.Namespace(folder=folder, strict_host_keys=True,
+        args = argparse.Namespace(folder=folder, strict_host_keys=True, progress=self.report_install,
                                   allow_private_endpoint=self.allow_private, **values)
         def install_verified():
             for role in ('entry', 'exit'):
+                node = 'A' if role == 'entry' else 'B'
+                self.report_install('ssh', f'Получение SSH-ключа узла {node}')
                 server = panel.read_server(role, args)
                 identity = host_identity(server)
+                self.report_install('ssh', f'Ожидает подтверждения SSH-ключа узла {node}', waiting=True)
                 self.ask_on_main(lambda: self.confirm('Проверка ключа узла',
                     f'{server.host}:{server.port}\n\n{identity}\n\n'
                     'Сверьте отпечаток с ключом в консоли провайдера перед отправкой пароля. Совпадает?'))
@@ -551,6 +649,64 @@ class Admin:
         self.status_rows = {}
         self.run('Проверка узлов', lambda: panel.inspect_status(args),
                  lambda rows: self.status_rows.update((row['role'], row) for row in rows))
+
+    def check_ports(self):
+        values = self.form('Проверить порты', [
+            ('tcp_ports', 'Дополнительные TCP-порты', '', False,
+             'Введите до 16 номеров через пробел или запятую. SSH-порты A и B проверяются автоматически.'),
+        ], 'Панель прочитает сокеты A и B по SSH и проверит TCP с этого компьютера.')
+        panel.diagnostic_ports(values['tcp_ports'])
+
+        def relay_password():
+            try:
+                return self.prompt('entry sudo password: ')
+            except Canceled:
+                return None
+
+        args = self.operator_args(tcp_ports=values['tcp_ports'], relay_password=relay_password)
+        self.run('Проверка портов A и B', lambda: panel.inspect_ports(args), self.show_ports)
+
+    def show_ports(self, results):
+        if hasattr(self, 'ports_window') and self.ports_window.winfo_exists():
+            self.ports_window.destroy()
+        window = self.ports_window = tk.Toplevel(self.root)
+        window.title('Порты узлов A и B')
+        window.transient(self.root)
+        window.geometry('870x500')
+        window.minsize(750, 360)
+        window.bind('<Escape>', lambda _: window.destroy())
+        content = ttk.Frame(window, padding=14)
+        content.pack(fill='both', expand=True)
+        ttk.Label(content, text='TCP проверен с этого компьютера до запроса нового допуска SPA. '
+                  'Мог действовать прежний допуск. Для UDP показаны сокеты и правила проброса.',
+                  wraplength=680, style='Muted.TLabel').pack(anchor='w', pady=(0, 8))
+        tabs = ttk.Notebook(content)
+        tabs.pack(fill='both', expand=True)
+        for role, name in (('entry', 'Вход A'), ('exit', 'Выход B')):
+            result = results[role]
+            tab = ttk.Frame(tabs, padding=10)
+            tabs.add(tab, text=name)
+            ttk.Label(tab, text=f'{name} · {result["host"]}').pack(anchor='w')
+            message = result['error'] or ('Сокеты прочитаны по SSH через A.' if role == 'exit' else
+                                          'Сокеты прочитаны по SSH.')
+            if role == 'entry' and result['forwards'] is None:
+                message += ' Активный UDP-проброс не удалось прочитать.'
+            ttk.Label(tab, text=message, wraplength=675, style='Muted.TLabel').pack(anchor='w', pady=4)
+            tree = self.table(
+                (('protocol', 'Протокол', 69), ('port', 'Порт', 69), ('socket', 'Адрес сокета или проброс', 295),
+                 ('tcp', 'TCP с этого компьютера', 220)),
+                'Сокет может слушать только на локальном адресе. Доступность из вашей сети указана отдельно.',
+                parent=tab)
+            rows = list(result['sockets'] or ())
+            for port, address, destination in result.get('forwards') or ():
+                rows.append(('udp', port, f'Проброс → {address}:{destination}'))
+            listening_tcp = {port for proto, port, _ in rows if proto == 'tcp'}
+            rows.extend(('tcp', port, '—') for port in result['tcp'] if port not in listening_tcp)
+            for protocol, port, address in sorted(rows):
+                state = result['tcp'].get(port) if protocol == 'tcp' else None
+                tree.insert('', 'end', values=(protocol.upper(), port, address, TCP_STATES.get(state, '—')))
+        ttk.Button(content, text='Закрыть', command=window.destroy).pack(anchor='e', pady=(8, 0))
+        self.repaint(window)
 
     def replace_node(self, role):
         entry = role == 'entry'

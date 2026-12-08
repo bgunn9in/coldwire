@@ -2,6 +2,7 @@
 """Install SPA and a private SSH path, or manage an installed COLDWIRE relay."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from functools import partial
@@ -14,6 +15,7 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -95,10 +97,14 @@ def connect(entry, exit_server, known_hosts, accept_new=False):
     with ExitStack() as cleanup:
         a = Remote(entry, known_hosts, accept_new, check_sudo=bool(entry.password))
         cleanup.callback(a.close)
-        path = a.transport.open_channel('direct-tcpip', (exit_server.host, exit_server.port), ('127.0.0.1', 0), timeout=10)
-        b = Remote(exit_server, known_hosts, accept_new, connection=path, check_sudo=bool(exit_server.password))
+        b = connect_exit(a, exit_server, known_hosts, accept_new)
         cleanup.callback(b.close)
         return a, b, cleanup.pop_all()
+
+
+def connect_exit(entry, server, known_hosts, accept_new):
+    path = entry.transport.open_channel('direct-tcpip', (server.host, server.port), ('127.0.0.1', 0), timeout=10)
+    return Remote(server, known_hosts, accept_new, connection=path, check_sudo=bool(server.password))
 
 
 def route(remote, subnet):
@@ -224,11 +230,15 @@ def setup_spa(entry, bind, gate, config, binary, port=SPA_PORT):
     entry.run('systemctl daemon-reload; systemctl enable --now coldwire-spa.service')
 
 
+def managed_servers(manifest, folder, bootstrap=None):
+    return [Server(item['role'], item['host'], item['host'], item['port'], item['user'],
+                   bootstrap[index].password if bootstrap else '', bootstrap[index].sudo_password if bootstrap else '',
+                   item['fingerprint'], folder / 'ssh') for index, item in enumerate(manifest['ssh'])]
+
+
 @contextmanager
 def authorized(manifest, folder, bootstrap=None, *, prompt=None):
-    endpoints = [Server(item['role'], item['host'], item['host'], item['port'], item['user'],
-                        bootstrap[index].password if bootstrap else '', bootstrap[index].sudo_password if bootstrap else '',
-                        item['fingerprint'], folder / 'ssh') for index, item in enumerate(manifest['ssh'])]
+    endpoints = managed_servers(manifest, folder, bootstrap)
     admit(endpoints[0].host, manifest['spa_port'], (folder / 'admin.key').read_text().strip())
     a, b, stack = connect(*endpoints, folder / 'known_hosts', True)
     with stack:
@@ -274,6 +284,9 @@ def install(args):
                 node.run(f'test ! -e {CONFIG}/pending.nft; cmp -s {CONFIG}/active.nft {CONFIG}/final.nft; {LIVE_TABLE}')
         print('Existing installation verified. Use the manage or ssh command.')
         return
+    progress = getattr(args, 'progress', None)
+    if progress:
+        progress('ssh')
     binary = spa_binary()
     first, second = (read_server(role, args) for role in ('entry', 'exit'))
     if first.address == second.address:
@@ -310,7 +323,9 @@ def install(args):
             raise DeployError('Entry route toward the exit uses a different source address')
         if args.strict_host_keys:
             print('Both bootstrap SSH identities verified.')
-        deploy(a, b, folder / 'native', DEFAULT_PORT, args.allow_private_endpoint)
+        deploy(a, b, folder / 'native', DEFAULT_PORT, args.allow_private_endpoint, progress=progress)
+        if progress:
+            progress('access')
         first_port, second_port = choose_ssh(a), choose_ssh(b)
         for remote, path, peer, port in ((a, a_path, second.address, first_port), (b, b_path, a_ip, second_port)):
             role = remote.server.role
@@ -331,6 +346,8 @@ def install(args):
             node.run(f'{STAGE} stage {CONFIG}/stage.nft; systemctl enable --now coldwire-lockdown-ssh.service')
         setup_spa(a, a_ip, admission_gate(a_path['dev'], a_ip, DEFAULT_PORT), config, binary)
         admit(first.address, SPA_PORT, device)
+        if progress:
+            progress('verify')
         finish_install(manifest, folder, (first, second))
     print('Installation complete. Client profile and operator keys:', folder)
 
@@ -570,6 +587,109 @@ def inspect_status(args):
             firewall_state = 'missing' if loaded else ('confirmed' if code == 0 else 'staged')
             rows.append({'role': node.server.role, 'ssh': running, 'firewall': firewall_state})
     return rows
+
+
+def diagnostic_ports(text):
+    numbers = text.replace(',', ' ').split()
+    if any(not re.fullmatch(r'[0-9]{1,5}', number) or not 1 <= int(number) <= 65535 for number in numbers):
+        raise ValueError('Укажите номера TCP-портов от 1 до 65535 через пробел или запятую.')
+    ports = {int(number) for number in numbers}
+    if len(ports) > 16:
+        raise ValueError('Укажите не больше 16 дополнительных TCP-портов за одну проверку.')
+    return ports
+
+
+def tcp_reachability(endpoint):
+    try:
+        with socket.create_connection(endpoint, timeout=1.5):
+            return 'reachable'
+    except ConnectionRefusedError:
+        return 'refused'
+    except TimeoutError:
+        return 'timeout'
+    except OSError:
+        return 'network_error'
+
+
+def socket_inventory(output):
+    sockets = set()
+    for line in output.decode().splitlines():
+        protocol, _, _, _, local, *_ = line.split()
+        address, _, port = local.rpartition(':')
+        sockets.add((protocol, int(port), address.strip('[]')))
+    return sorted(sockets)
+
+
+def relay_inventory(output):
+    forwards = set()
+    for item in json.loads(output)['nftables']:
+        expressions = item.get('rule', {}).get('expr', [])
+        target = next((expr['dnat'] for expr in expressions if 'dnat' in expr), None)
+        if not isinstance(target, dict) or type(target.get('port')) is not int:
+            continue
+        for expr in expressions:
+            match = expr.get('match', {})
+            if (match.get('left') == {'payload': {'protocol': 'udp', 'field': 'dport'}}
+                    and match.get('op') == '==' and type(match.get('right')) is int):
+                address = str(ipaddress.IPv4Address(target['addr']))
+                forwards.add((match['right'], address, target['port']))
+    return sorted(forwards)
+
+
+def read_node_ports(remote, result):
+    try:
+        result['sockets'] = socket_inventory(remote.run('ss -H -ltnu', privileged=False, timeout=10))
+    except PANEL_ERRORS:
+        result['error'] = 'Не удалось прочитать список сокетов по SSH.'
+
+
+@workspace_operation
+def inspect_ports(args):
+    folder = args.folder.resolve()
+    manifest = json.loads((folder / 'operator.json').read_text())
+    assert_operator(manifest)
+    a, b = managed_servers(manifest, folder)
+    ports = diagnostic_ports(args.tcp_ports)
+    results = {node.role: {'host': node.host, 'tcp': {}, 'sockets': None, 'error': None} for node in (a, b)}
+    checks = [(node, port) for node in (a, b) for port in sorted(ports | {node.port})]
+    # Measure direct TCP before obtaining a new SPA lease for the SSH inventory.
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        states = pool.map(tcp_reachability, [(node.host, port) for node, port in checks])
+        for (node, port), state in zip(checks, states):
+            results[node.role]['tcp'][port] = state
+
+    entry, exit_node = results[a.role], results[b.role]
+    entry['forwards'] = None
+    known = folder / 'known_hosts'
+    with ExitStack() as cleanup:
+        try:
+            admit(a.host, manifest['spa_port'], (folder / 'admin.key').read_text().strip())
+            remote_a = Remote(a, known, False, check_sudo=False)
+            cleanup.callback(remote_a.close)
+        except PANEL_ERRORS:
+            entry['error'] = 'Не удалось подключиться к A через SPA и SSH.'
+            exit_node['error'] = 'Для просмотра сокетов B нужен доступ по SSH через A.'
+            return results
+        read_node_ports(remote_a, entry)
+        try:
+            remote_b = connect_exit(remote_a, b, known, False)
+            cleanup.callback(remote_b.close)
+        except PANEL_ERRORS:
+            exit_node['error'] = 'Не удалось подключиться к B по SSH через A.'
+        else:
+            read_node_ports(remote_b, exit_node)
+
+        try:
+            request_password = getattr(args, 'relay_password', None)
+            if remote_a.needs_sudo_password and request_password:
+                a.sudo_password = request_password() or ''
+            rule = '-j list chain ip blackice_relay prerouting'
+            command = f'if command -v nft >/dev/null; then nft {rule}; else {TOOLS}/nft {rule}; fi'
+            entry['forwards'] = relay_inventory(remote_a.run(
+                command, privileged=not remote_a.needs_sudo_password or bool(a.sudo_password), timeout=10))
+        except (TypeError, *PANEL_ERRORS):
+            pass
+    return results
 
 
 def write_status(path, rows):

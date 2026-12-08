@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from convert_profile import awg_section, client_config, convert, decode, encode
 from exit_config import client_profile
@@ -66,6 +66,37 @@ class AccessPanelTests(unittest.TestCase):
 
     def register_service(self, _, config, *_args):
         self.spa = config
+
+    def test_ports_preserve_the_entry_inventory_when_the_exit_ssh_fails(self):
+        for node in self.manifest['ssh']:
+            node['fingerprint'] = 'test'
+        (self.folder / 'operator.json').write_text(json.dumps(self.manifest))
+        sockets = b'tcp LISTEN 0 128 127.0.0.1:8080 0.0.0.0:*\nudp UNCONN 0 0 [::]:62201 [::]:*\n'
+        rule = {'nftables': [{'rule': {'expr': [
+            {'match': {'left': {'payload': {'protocol': 'udp', 'field': 'dport'}}, 'op': '==', 'right': 32498}},
+            {'dnat': {'addr': '192.0.2.20', 'port': 32497}},
+        ]}}]}
+        entry = Mock(needs_sudo_password=False)
+        entry.run.side_effect = [sockets, json.dumps(rule).encode()]
+        with (patch.object(panel, 'admit') as admit, patch.object(panel, 'Remote', return_value=entry),
+              patch.object(panel, 'connect_exit', side_effect=OSError('B unavailable')),
+              patch.object(panel, 'tcp_reachability', return_value='timeout') as check):
+            def authorize(*_):
+                self.assertEqual(check.call_count, 4)
+            admit.side_effect = authorize
+            result = panel.inspect_ports(Namespace(folder=self.folder, tcp_ports='8080, 8080'))
+        self.assertEqual(result['entry']['sockets'], [('tcp', 8080, '127.0.0.1'), ('udp', 62201, '::')])
+        self.assertEqual(result['entry']['forwards'], [(32498, '192.0.2.20', 32497)])
+        self.assertIsNone(result['exit']['sockets'])
+        self.assertEqual(result['exit']['tcp'][8080], 'timeout')
+        self.assertIn('через A', result['exit']['error'])
+        entry.close.assert_called_once_with()
+
+    def test_diagnostic_ports_accept_only_selected_port_numbers(self):
+        self.assertEqual(panel.diagnostic_ports('80, 443 80'), {80, 443})
+        for value in ('0', '65536', '1-65535', 'other-host:443', ' '.join(map(str, range(1, 18)))):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                panel.diagnostic_ports(value)
 
     def arguments(self, **overrides):
         return Namespace(**({'folder': self.folder, 'source': self.source, 'name': 'migrated',

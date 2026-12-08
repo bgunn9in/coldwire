@@ -220,7 +220,7 @@ def probe_relay(exit_server, address, port):
         raise DeployError('AWG relay verification did not pass')
 
 
-def deploy(entry, exit_server, output, port, allow_private=False):
+def deploy(entry, exit_server, output, port, allow_private=False, *, progress=None):
     if output.exists():
         raise FileExistsError('Use a new output directory; existing profiles are never overwritten')
     source, destination = entry.server.address, exit_server.server.address
@@ -228,6 +228,8 @@ def deploy(entry, exit_server, output, port, allow_private=False):
     private_option = ' --allow-private-endpoint' if allow_private else ''
     nodes = (entry, exit_server)
     try:
+        if progress:
+            progress('prepare')
         entry.upload(package(ENTRY_FILES))
         exit_server.upload(package(EXIT_FILES + ('servers/preflight-host.sh',)))
         for remote in nodes:
@@ -241,6 +243,8 @@ def deploy(entry, exit_server, output, port, allow_private=False):
         exit_server.run(f'python3 {exit_server.kit}/install_exit.py {exit_args} --check-only')
         for remote in nodes:
             remote.promote()
+        if progress:
+            progress('exit')
         print('Installing native AmneziaWG on B', flush=True)
         exit_server.run(f'python3 {REMOTE}/install_exit.py {exit_args}')
         output.mkdir(mode=0o700)
@@ -249,6 +253,8 @@ def deploy(entry, exit_server, output, port, allow_private=False):
         if (client['hostName'], client['port']) != (destination, port):
             raise DeployError('Downloaded profile endpoint did not match B')
         write_private(output / 'client.vpn', profile)
+        if progress:
+            progress('relay')
         print('Installing UDP relay on A and testing it before confirmation', flush=True)
         entry.run(f'{environment} bash {REMOTE}/servers/install-entry.sh {entry_args}')
         probe_relay(exit_server, source, port)

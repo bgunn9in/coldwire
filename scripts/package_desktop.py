@@ -135,7 +135,7 @@ def package(output, version, supplied_spa=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
-    parser.add_argument('--version', default='0.2.0')
+    parser.add_argument('--version', default='0.3.0')
     parser.add_argument('--spa-binary', type=Path, help='Use a previously built Linux amd64 executable')
     args = parser.parse_args()
     package(args.output.resolve(), args.version, args.spa_binary)

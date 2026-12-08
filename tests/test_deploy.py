@@ -64,7 +64,7 @@ class DeploymentTests(unittest.TestCase):
     def test_failed_probe_never_confirms_and_profiles_survive(self):
         from convert_profile import encode
         from test_tools import fixture
-        calls = []
+        calls, stages = [], []
         profile = encode(fixture())
 
         class FakeRemote:
@@ -92,9 +92,10 @@ class DeploymentTests(unittest.TestCase):
             entry = FakeRemote('entry', '192.168.76.10')
             exit_node = FakeRemote('exit', '198.51.100.20')
             with self.assertRaisesRegex(deploy.DeployError, 'simulated failed probe'):
-                deploy.deploy(entry, exit_node, output, 32497, True)
+                deploy.deploy(entry, exit_node, output, 32497, True, progress=stages.append)
             self.assertEqual((output / 'client.vpn').read_bytes(), profile)
         self.assertFalse(any('confirm-entry.sh' in command for _, command in calls))
+        self.assertEqual(stages, ['prepare', 'exit', 'relay'])
         checks = [index for index, (_, cmd) in enumerate(calls) if cmd.endswith('--check-only') or 'AWG_PREFLIGHT_ONLY' in cmd]
         first_promote = calls.index(('entry', 'promote'))
         self.assertEqual(len(checks), 2)

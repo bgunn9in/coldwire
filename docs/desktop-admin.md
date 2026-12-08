@@ -22,9 +22,17 @@ The desktop interface is in Russian. The panel follows the system's light or dar
 2. Choose a new operator folder. Compare the SSH fingerprints shown in the app with the ones from the providers' consoles. The app asks for confirmation before sending the SSH passwords.
 3. Use **Проверить узлы** after setup, then import `client1.vpn` from the operator folder into the VPN client. Connect and check the public IPv4. A site reached through the tunnel should see B's address.
 
+During setup, the panel shows the current step and how long it has been running. It marks SSH fingerprints that need your confirmation. If setup fails, the panel shows which step failed and keeps the previous steps in the journal.
+
 To manage an existing installation, click **Открыть папку оператора**. **SSH на A** and **SSH на B** open a terminal. The connection to B goes through A. After checking both nodes, you can save the SSH and firewall status with **Сохранить отчёт**. The report contains the node roles and their status.
 
 For older installations with pilot SPA and a Docker exit, use **Перенести B на systemd**. Once it starts, verify SSH and an existing VPN profile within ten minutes. Use **Подтвердить** after those checks or **Откатить** to restore the previous configuration. New installations use native AmneziaWG on B.
+
+## Check ports on A and B
+
+Open **Узлы A и B** and choose **Проверить порты…**. The panel checks the saved SSH ports and any additional TCP ports you enter. It connects from your computer using the current network and any existing SPA lease. A timeout is shown as **Нет ответа**.
+
+The results also show the addresses of TCP and UDP sockets on each node. The panel reads B through A over SSH. A's AmneziaWG forwarding comes from the active relay rules and may have no listening socket on A. The UDP rows describe sockets and forwarding rules. The TCP result column applies to the selected TCP ports.
 
 ## Replace A or B
 
