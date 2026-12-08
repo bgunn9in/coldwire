@@ -26,6 +26,8 @@ class PilotRollbackTests(unittest.TestCase):
         self.marker = self.state / 'pilot-upgrade'
         self.proof = self.state / 'pending.pilot-rollback'
         self.dropin = root / '50-lockdown.conf'
+        self.relay = root / 'blackice-relay.nft'
+        self.sshd = self.state / 'sshd.conf'
         confirmed = root / 'confirmed'
         confirmed.touch()
         self.candidate = root / 'candidate.nft'
@@ -34,6 +36,7 @@ class PilotRollbackTests(unittest.TestCase):
         self.calls.touch()
         self.script = root / 'stage-lockdown.sh'
         source = (LOADER.read_text().replace('/etc/coldwire-lockdown', shlex.quote(str(self.state)))
+                  .replace('/etc/blackice-relay.nft', shlex.quote(str(self.relay)))
                   .replace('/run/coldwire-lockdown.lock', shlex.quote(str(root / 'lock')))
                   .replace('/var/lib/coldwire-spa-pilot/confirmed', shlex.quote(str(confirmed)))
                   .replace('/etc/systemd/system/coldwire-spa-pilot.service.d/50-lockdown.conf',
@@ -42,8 +45,11 @@ class PilotRollbackTests(unittest.TestCase):
         bin_path = root / 'bin'
         bin_path.mkdir()
         for name, command in {
-            'nft': 'if [ "$1" = list ] && [ "$2" = table ]; then exit 1; fi\ncat >/dev/null',
+            'nft': ('if [ "$1" = list ] && [ "$2" = table ]; then exit 1; fi\n'
+                    'if [ "$1" = list ]; then exit 0; fi\ncat >/dev/null'),
             'systemd-run': 'exit 0',
+            'sshd': 'exit 0',
+            'conntrack': 'exit 0',
             'systemctl': 'printf "%s\\n" "$*" >> ' + shlex.quote(str(self.calls)),
         }.items():
             fake = bin_path / name
@@ -109,6 +115,29 @@ class PilotRollbackTests(unittest.TestCase):
         self.active.unlink()
         self.run_loader('load', succeeds=False)
         self.assertEqual(self.dropin.read_text(), 'confirmed admin override\n')
+
+    def test_node_redirect_rolls_back_without_ssh_and_on_boot(self):
+        final = self.state / 'final.nft'
+        next_relay = self.relay.with_name('relay-candidate.nft')
+        next_ssh = self.sshd.with_name('sshd-candidate.conf')
+        next_relay.write_text('replacement relay\n')
+        next_ssh.write_text('replacement ssh\n')
+        for action in ('rollback', 'load'):
+            with self.subTest(action=action):
+                self.relay.write_text('original relay\n')
+                self.sshd.write_text('original ssh\n')
+                self.active.write_text('original firewall\n')
+                final.write_bytes(self.active.read_bytes())
+                self.run_loader('stage-node', self.candidate)
+                self.run_loader('redirect', next_relay, next_ssh, '192.0.2.1', '32497')
+                self.assertEqual(self.relay.read_bytes(), next_relay.read_bytes())
+                self.assertEqual(self.sshd.read_bytes(), next_ssh.read_bytes())
+                args = (self.ticket.read_text().strip(),) if action == 'rollback' else ()
+                self.run_loader(action, *args)
+                self.assertEqual(self.relay.read_text(), 'original relay\n')
+                self.assertEqual(self.sshd.read_text(), 'original ssh\n')
+                self.assertEqual(self.active.read_bytes(), final.read_bytes())
+                self.assertFalse(self.pending.exists())
 
 
 if __name__ == '__main__':

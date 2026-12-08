@@ -102,7 +102,9 @@ def preflight(args):
         raise ValueError('Existing forwarding detected; use a dedicated clean VPS')
     if shutil.which('ufw') and 'Status: active' in run('ufw', 'status'):
         raise ValueError('Active UFW detected; refusing to change host firewall')
-    if shutil.which('nft') and run('nft', 'list', 'tables'):
+    tables = run('nft', 'list', 'tables').splitlines() if shutil.which('nft') else []
+    expected = ['table inet coldwire_lockdown'] if getattr(args, 'under_lockdown', False) else []
+    if tables != expected:
         raise ValueError('Existing nftables tables detected')
     links = json.loads(run('ip', '-j', '-d', 'link', 'show'))
     if any(d.get('linkinfo', {}).get('info_kind') in {'wireguard', 'amneziawg'} for d in links):
@@ -315,12 +317,14 @@ def restore(args):
     if state.get('installer') != MARKER or (saved / 'awg0.conf').read_text() != server_config(state):
         raise ValueError('Invalid native backup')
     args.port = state['port']
-    args.entry, args.entry_port = state.get('entry'), state['entry_port']
+    if args.entry is None:
+        args.entry, args.entry_port = state.get('entry'), state['entry_port']
     args.client = 'restored'
     preflight(args)
     package = args.backup / BUNDLE.name
     prepare(read_bundle(package), package)
     state['endpoint'] = args.endpoint
+    state['entry'], state['entry_port'] = args.entry, args.entry_port
     state['wan_interface'] = json.loads(run('ip', '-j', 'route', 'get', '1.1.1.1'))[0]['dev']
     shutil.copytree(args.backup / 'clients', CLIENTS)
     activate(state)
@@ -342,6 +346,7 @@ def main():
             sub.add_argument('--check-only', action='store_true')
         if name == 'restore':
             sub.add_argument('--backup', type=Path, required=True)
+            sub.add_argument('--under-lockdown', action='store_true', help=argparse.SUPPRESS)
         sub.set_defaults(action=action)
     sub = commands.add_parser('add-client')
     sub.add_argument('--name', required=True)

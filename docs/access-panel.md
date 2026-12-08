@@ -23,9 +23,9 @@ The installer picks an available SSH port in that TCP range on each node. It clo
 
 On the computer you use for administration, install standard CPython 3.10 or newer and the OpenSSH client. On Ubuntu and Debian the packages are `python3`, `python3-venv` and `openssh-client`.
 
-Download and extract `COLDWIRE-Access-Panel.zip`, or clone the repository to use `main`. The release ZIP bundles the Linux SPA server binary. For a new installation from source, install Go on the operator computer so the panel can build that binary. [Panel releases](https://github.com/bgunn9in/coldwire/releases/latest)
+Download and extract `COLDWIRE-Access-Panel.zip` from the same release as your desktop panel. The ZIP bundles the Linux SPA server binary. For a new installation from source, install Go on the operator computer so the panel can build that binary. [Panel releases](https://github.com/bgunn9in/coldwire/releases)
 
-On Windows, double-click `COLDWIRE-Admin.cmd` in the extracted folder. The launcher looks for an installation in that folder first, then in `%LOCALAPPDATA%\COLDWIRE\access-panel`. If both locations are empty, the panel offers **Install COLDWIRE**.
+On Windows, double-click `COLDWIRE-Admin.cmd` in the extracted folder. The panel opens the last operator folder selected in either interface. On first launch it checks for an installation in the extracted folder and in `%LOCALAPPDATA%\COLDWIRE\access-panel`. If it finds neither, choose **Install COLDWIRE**.
 
 To open a specific installation, run this from the extracted folder in PowerShell.
 
@@ -33,15 +33,15 @@ To open a specific installation, run this from the extracted folder in PowerShel
 .\COLDWIRE-Admin.cmd --folder "C:\path to\operator files"
 ```
 
-On Linux, open a terminal in the extracted folder and run
+On Linux or macOS, open a terminal in the extracted folder and run
 
 ```bash
 bash COLDWIRE-Admin.sh
 ```
 
-The Linux launcher checks the extracted folder first, then `${XDG_DATA_HOME:-$HOME/.local/share}/coldwire/access-panel`. To open a different installation, pass `--folder "/path to/operator files"`.
+The Linux panel checks the last selected operator folder, the extracted folder and then `${XDG_DATA_HOME:-$HOME/.local/share}/coldwire/access-panel`. To open a different installation, pass `--folder "/path to/operator files"`.
 
-Choose **Install COLDWIRE**. Enter A’s IPv4, SSH username and password, then repeat for B. Append `:port` if SSH uses a port other than 22. The launchers install their Python dependencies into `.venv`. The installer records each SSH host key and checks it on later connections. When setup completes, the management menu opens.
+Choose **Install COLDWIRE**. Enter A’s IPv4, SSH username and password, then repeat for B. Append `:port` if SSH uses a port other than 22. Compare the SSH fingerprints with the ones in your providers’ consoles. The installer sends the passwords after confirmation. The launchers install their Python dependencies into `.venv`. When setup completes, the management menu opens.
 
 The installer checks both nodes, starts AmneziaWG on B and verifies the relay through A. It then stages the firewall rules and checks a fresh SSH connection through SPA plus an AmneziaWG handshake before confirming the final rules. Each lockdown stage has a three-minute rollback timer. A reboot also discards an unconfirmed stage.
 
@@ -61,7 +61,7 @@ Run the same launcher again to open the panel.
 | --- | --- |
 | `1 Status` | Checks SSH and the firewall. The preview also checks SPA on A and AmneziaWG on B, shows the last handshake and interface counters, and measures TCP setup time from A to B. |
 | `2 List users and devices` | Lists profiles and their assigned users. |
-| `3 Add device and export profile` | Registers the AmneziaWG peer on B and its SPA key on A, then writes `<device>.vpn` into the operator folder. |
+| `3 Add device and export profile` | Registers the AmneziaWG peer and SPA key, saves the profile in the operator folder and offers a copy at a path you choose. |
 | `4 Revoke device` | Removes that device’s VPN peer and SPA key. |
 | `5 SSH to entry` / `6 SSH to exit` | Opens a shell through the administrative SPA path. The connection to B goes through A. |
 | `7 Revoke user and all their devices` | Revokes every device assigned to that user. |
@@ -70,14 +70,29 @@ Run the same launcher again to open the panel.
 | `10 Restore from backup` | Checks a `.cwbackup`, restores an operator folder or exports the files needed to recover A and B. Available before installation too. |
 | `11 Create backup` | Reads both nodes over administrative SSH and saves an encrypted copy with the operator folder. |
 | `12 Update split-tunneling lists` | Writes two AmneziaVPN exclusion lists locally. Available before installation, with no SSH credentials required. |
+| `13 Open operator folder` | Opens another installation or a restored operator folder. |
+| `14 Save status report` | Saves the roles and SSH and firewall status to a new JSON file. |
+| `15 Copy or delete files` | Copies or deletes local profiles, backups, settings, recovery keys and routing lists. |
+| `17 New installation` | Creates a separate relay and operator folder. |
+| `18 Replace A or B` | Replaces one server in a native installation and opens a new operator folder. |
 
-In **12**, choose a data source and optionally give the panel a folder of earlier lists for comparison. The panel prints the path to both new JSON files. Import the list you want in AmneziaVPN. [Split-tunneling guide](lists.md)
+In **12**, choose a data source and optionally give the panel a folder of earlier lists for comparison. Option **3** lets you choose where to save the lists and keep A and B out of direct routes. Import the list you want in AmneziaVPN. [Split-tunneling guide](lists.md)
 
 Give each device a unique name. Use the same user name for several devices when you want to manage them together. To rotate a device key, add a replacement, test its profile, then revoke the old device. Send users only their own device profiles. The operator folder also holds administrative keys and pinned SSH host keys.
 
 ### Save a diagnostic report
 
+Use menu item **14** or run `python coldwire_access.py --folder "PATH" status --output relay-status.json` for the same report as **Save report** in the desktop panel. It records the time of the check and the roles, SSH status and firewall status of the nodes.
+
 In the diagnostics preview, run `python coldwire_access.py --folder "PATH" status --report relay-health.json` with the Python environment used by the panel. Pick an unused filename. The panel opens three TCP connections from A to B’s SSH port and records their setup times in microseconds. The report also includes service states. Addresses, device names and keys are omitted. [Download the diagnostics preview](https://github.com/bgunn9in/coldwire/releases/tag/preview-panel-diagnostics-20261128)
+
+### Replace A or B
+
+Use **18 Replace A or B** with a pair set up using the native COLDWIRE installer. Use a clean amd64 replacement with a different IPv4 and make sure both current nodes are reachable. If you plan to replace both nodes, open the operator folder created during the first replacement before starting the second.
+
+Replacing A moves the SPA keys and updates the COLDWIRE profiles saved in the current operator folder. Import the updated profiles when the operation completes. Replacing B preserves the AmneziaWG server key, peers and tunnel addresses. A forwards to the new exit. If traffic stalls after the switch, reconnect with the same COLDWIRE profile.
+
+The panel arms the retained node's rollback before switching traffic and tests management SSH and an AmneziaWG handshake before confirmation. If the operation fails, check the old pair after the timer expires. The old operator folder stays on disk. A successful replacement retires the old route, so reopening that folder alone does not roll back a completed switch.
 
 ### Import an AmneziaVPN export
 

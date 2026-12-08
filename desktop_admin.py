@@ -4,7 +4,6 @@
 import argparse
 from concurrent.futures import Future
 from datetime import datetime
-from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
@@ -12,7 +11,6 @@ from queue import Empty, Queue
 import re
 import shlex
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -22,10 +20,9 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 import zlib
 
-import paramiko
-
 import coldwire_access as panel
-from deploy import fingerprint
+from deploy import host_identity
+from node_replacement import replace_node
 from desktop_files import copy_private, issue_and_export, regular
 from desktop_icons import icon, tint
 from desktop_theme import DARK, LIGHT, ON_HIGHLIGHT, native_title_bar, system_dark
@@ -93,14 +90,6 @@ class Form(simpledialog.Dialog):
 
     def apply(self):
         self.result = {key: entry.get() for key, entry in self.entries.items()}
-
-
-def host_identity(server):
-    with socket.create_connection((server.host, server.port), timeout=12) as connection:
-        with paramiko.Transport(connection) as transport:
-            transport.banner_timeout = 12
-            transport.start_client(timeout=12)
-            return fingerprint(transport.get_remote_server_key())
 
 
 def launch_terminal(command, *, cwd):
@@ -501,6 +490,12 @@ class Admin:
                                            f'{entry["host"]}:{entry["port"]}', status.get('ssh', 'Не проверен'),
                                            firewall.get(status.get('firewall'), 'Не проверен')))
         existing, native, unit, _ = panel.panel_backends(self.manifest)
+        if not existing and unit != panel.PILOT_SPA:
+            actions = self.row()
+            self.button(actions, 'Заменить вход A…', lambda: self.replace_node('entry'),
+                        hint='Настроить новый вход и сохранить обновлённые профили в отдельную папку оператора.')
+            self.button(actions, 'Заменить выход B…', lambda: self.replace_node('exit'),
+                        hint='Перенести AmneziaWG на новый выход, сохранив ключ сервера, пиры и адрес подключения.')
         if existing and unit == panel.PILOT_SPA:
             actions = self.row()
             self.button(actions, 'Состояние миграции B', lambda: self.migrate('status'),
@@ -557,11 +552,34 @@ class Admin:
         self.run('Проверка узлов', lambda: panel.inspect_status(args),
                  lambda rows: self.status_rows.update((row['role'], row) for row in rows))
 
+    def replace_node(self, role):
+        entry = role == 'entry'
+        title = 'Замена входа A' if entry else 'Замена выхода B'
+        values = self.form(title, [
+            (role, 'Новый IPv4[:порт SSH]', '', False, 'Адрес чистого сервера. Порт SSH по умолчанию — 22.'),
+            (role + '_user', 'Логин SSH', 'root', False, 'Пользователь root или учётная запись с sudo.'),
+            (role + '_password', 'Пароль SSH', '', True, 'Пароль уйдёт только после проверки ключа SSH.'),
+        ], 'После замены A понадобится импортировать обновлённые профили.' if entry else
+           'При смене B VPN может прерваться. Если трафик не восстановится, переподключитесь с тем же профилем.')
+        if any(not value for value in values.values()):
+            raise ValueError('Заполните IP, логин и пароль.')
+        output = self.new_folder('Где сохранить новую папку оператора', 'coldwire-operator-' + ('a' if entry else 'b'))
+        self.confirm(title, 'Подготовить новый сервер и переключить на него пару после проверки SSH и VPN?')
+
+        def verify(server):
+            self.ask_on_main(lambda: self.confirm('Проверка ключа узла',
+                f'{server.host}:{server.port}\n\n{server.fingerprint}\n\n'
+                'Совпадает с отпечатком в консоли провайдера?'))
+            return True
+
+        args = self.operator_args(node=role, to=output, identity=verify,
+                                  allow_private_endpoint=self.allow_private, **values)
+        self.run(title, lambda: replace_node(args), self.choose_operator)
+
     def save_status(self):
         output = self.choose(filedialog.asksaveasfilename, title='Сохранить отчёт без адресов и ключей',
                              initialfile='coldwire-status.json', defaultextension='.json')
-        write_private(output, json.dumps({'checked': datetime.now().astimezone().isoformat(),
-                                         'nodes': list(self.status_rows.values())}, indent=2) + '\n')
+        panel.write_status(output, list(self.status_rows.values()))
         self.notice.set('Отчёт сохранён')
 
     def ssh(self, role):
@@ -890,18 +908,7 @@ class Admin:
 
 
 def assert_operator(manifest):
-    if not isinstance(manifest, dict) or not isinstance(manifest.get('ssh'), list):
-        raise ValueError('Формат operator.json не распознан.')
-    nodes = manifest['ssh']
-    if (len(nodes) != 2 or any(not isinstance(node, dict) or not {'host', 'port'} <= node.keys() for node in nodes)
-            or [node.get('role') for node in nodes] != ['entry', 'exit']):
-        raise ValueError('В operator.json должны быть два узла: вход и выход.')
-    for node in nodes:
-        if (not isinstance(node['host'], str) or str(IPv4Address(node['host'])) != node['host']
-                or not isinstance(node['port'], int) or not 1 <= node['port'] <= 65535
-                or not panel.NAME.fullmatch(node.get('user', ''))):
-            raise ValueError('Проверьте адреса, SSH-порты и логины в operator.json.')
-    panel.panel_backends(manifest)
+    panel.assert_operator(manifest)
 
 
 def main():

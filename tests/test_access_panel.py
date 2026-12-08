@@ -8,11 +8,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from convert_profile import awg_section, client_config, decode, encode
+from convert_profile import awg_section, client_config, convert, decode, encode
 from exit_config import client_profile
 
 if importlib.util.find_spec('paramiko'):
     import coldwire_access as panel
+    import node_replacement
 
 
 def key(value):
@@ -171,7 +172,7 @@ class AccessPanelTests(unittest.TestCase):
             self.assertTrue(args.allow_private_endpoint)
             manifest.write_text(json.dumps(self.manifest))
 
-        with (patch('builtins.input', side_effect=['1', '2', '0']),
+        with (patch('builtins.input', side_effect=['1', '', '2', '0']),
               patch.object(panel, 'install', side_effect=install) as wizard,
               patch.object(panel, 'manage') as manage,
               patch('builtins.print')):
@@ -209,6 +210,47 @@ class AccessPanelTests(unittest.TestCase):
                 if answer == 'y':
                     arguments.append(['--compare-with', 'Previous lists', '--offline'])
                 self.assertEqual([call.args[0] for call in update.call_args_list], arguments)
+
+    def test_entry_replacement_changes_endpoint_and_preserves_credentials(self):
+        old_a = self.manifest['ssh'][0]['host']
+        new_a = '192.0.2.30'
+        device_key = 'ab' * 32
+        profile = convert(self.guest, old_a, self.manifest['awg_port'], spa_key=device_key)
+        name = 'device.vpn'
+        (self.folder / name).write_bytes(encode(profile))
+        (self.folder / 'devices.json').write_text(json.dumps({'device': {'user': 'owner', 'spa': device_key}}))
+        output = self.folder / 'export'
+        output.mkdir()
+        node_replacement.export_profiles(self.folder, output, self.manifest, new_a)
+        updated = decode((output / name).read_bytes())
+        self.assertEqual(updated['hostName'], new_a)
+        before, after = (client_config(awg_section(item)) for item in (profile, updated))
+        self.assertEqual(after, before | {'hostName': new_a, 'config': before['config'].replace(old_a, new_a)})
+        self.assertFalse((output / self.source.name).exists())
+        self.assertEqual((self.folder / name).read_bytes(), encode(profile))
+
+    def test_replacement_menu_opens_the_new_operator_folder(self):
+        output = self.folder / 'new'
+        output.mkdir()
+        (output / 'operator.json').write_text(json.dumps(self.manifest))
+        args = Namespace(folder=self.folder, allow_private_endpoint=True)
+        with (patch('builtins.input', side_effect=['18', 'B', str(output), 'yes', '0']),
+              patch.object(panel, 'replacement', return_value=output) as replace, patch('builtins.print')):
+            panel.panel(args)
+        replacement = replace.call_args.args[0]
+        self.assertEqual((replacement.node, replacement.to), ('exit', output))
+        self.assertEqual(args.folder, output)
+
+    def test_console_copy_and_delete_keeps_device_registry(self):
+        output = self.folder / 'exports'
+        output.mkdir()
+        with (patch('builtins.input', side_effect=[str(self.source), '1', str(output)]), patch('builtins.print')):
+            panel.files_menu(self.folder)
+        self.assertEqual((output / self.source.name).read_bytes(), self.source.read_bytes())
+        with (patch('builtins.input', side_effect=[str(self.source), '2', 'yes']), patch('builtins.print')):
+            panel.files_menu(self.folder)
+        self.assertFalse(self.source.exists())
+        self.assertTrue((self.folder / 'devices.json').is_file())
 
     def test_migration_menu_requires_confirmation_for_changes(self):
         (self.folder / 'operator.json').write_text(json.dumps(self.manifest | {'legacy_exit': True}))

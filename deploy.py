@@ -47,6 +47,15 @@ def fingerprint(key):
     return 'SHA256:' + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip('=')
 
 
+def host_identity(server):
+    import paramiko
+    with socket.create_connection((server.host, server.port), timeout=12) as connection:
+        with paramiko.Transport(connection) as transport:
+            transport.banner_timeout = 12
+            transport.start_client(timeout=12)
+            return fingerprint(transport.get_remote_server_key())
+
+
 def verify_host_key(path, server, key, accept_new):
     import paramiko
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

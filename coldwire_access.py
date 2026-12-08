@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import ExitStack, contextmanager
+from datetime import datetime
 from functools import partial
 from getpass import getpass
 import ipaddress
@@ -23,9 +24,10 @@ import zlib
 import paramiko
 
 from convert_profile import awg_section, client_config, convert, decode, encode
-from deploy import ROOT, DeployError, Remote, Server, deploy, probe_relay, validate_address
+from deploy import ROOT, DeployError, Remote, Server, deploy, host_identity, probe_relay, validate_address
+from desktop_files import copy_private, issue_and_export, regular
 from exit_config import replace_private, valid_key, write_private
-from operator_lock import workspace_operation
+from operator_lock import locked, workspace_operation
 import create_backup
 import exit_migration
 import legacy_profiles
@@ -209,7 +211,7 @@ def admit(address, port, secret):
             time.sleep(0.4)
 
 
-def setup_spa(entry, bind, gate, config, binary):
+def setup_spa(entry, bind, gate, config, binary, port=SPA_PORT):
     for name in ('stage-access.sh',):
         install_file(entry, name, '/opt/coldwire-access')
     install_file(entry, 'coldwire-access-firewall.service', '/etc/systemd/system')
@@ -217,7 +219,7 @@ def setup_spa(entry, bind, gate, config, binary):
     entry.run('systemctl daemon-reload; systemctl enable --now coldwire-access-firewall.service')
     put(entry, SPA, json.dumps(config, indent=2) + '\n')
     put(entry, '/opt/coldwire-access/coldwire-spa', binary, 0o755)
-    put(entry, '/etc/coldwire-access/spa.env', f'CW_SPA_BIND={bind}\nCW_SPA_PORT={SPA_PORT}\n')
+    put(entry, '/etc/coldwire-access/spa.env', f'CW_SPA_BIND={bind}\nCW_SPA_PORT={port}\n')
     install_file(entry, 'coldwire-spa.service', '/etc/systemd/system')
     entry.run('systemctl daemon-reload; systemctl enable --now coldwire-spa.service')
 
@@ -276,6 +278,12 @@ def install(args):
     first, second = (read_server(role, args) for role in ('entry', 'exit'))
     if first.address == second.address:
         raise ValueError('Use two different servers')
+    if args.strict_host_keys:
+        for server in (first, second):
+            if not server.fingerprint:
+                server.fingerprint = host_identity(server)
+                if not verify_identity(server):
+                    raise ValueError('SSH fingerprint was not confirmed')
     folder.mkdir(parents=True, mode=0o700)
     try:
         restore_backup.restrict_directory(folder)
@@ -346,6 +354,21 @@ def panel_backends(manifest):
         raise ValueError('native_exit needs absolute Linux paths for awg and config')
     unit, keyfile = (PILOT_SPA, PILOT_KEYS) if pilot else ('coldwire-spa.service', SPA)
     return legacy or native is not None, native, unit, keyfile
+
+
+def assert_operator(manifest):
+    if not isinstance(manifest, dict) or not isinstance(manifest.get('ssh'), list):
+        raise ValueError('Формат operator.json не распознан.')
+    nodes = manifest['ssh']
+    if (len(nodes) != 2 or any(not isinstance(node, dict) or not {'host', 'port'} <= node.keys() for node in nodes)
+            or [node.get('role') for node in nodes] != ['entry', 'exit']):
+        raise ValueError('В operator.json должны быть два узла: вход и выход.')
+    for node in nodes:
+        if (not isinstance(node['host'], str) or str(ipaddress.IPv4Address(node['host'])) != node['host']
+                or type(node['port']) is not int or not 1 <= node['port'] <= 65535
+                or not NAME.fullmatch(node.get('user', ''))):
+            raise ValueError('Проверьте адреса, SSH-порты и логины в operator.json.')
+    panel_backends(manifest)
 
 
 @workspace_operation
@@ -549,6 +572,11 @@ def inspect_status(args):
     return rows
 
 
+def write_status(path, rows):
+    write_private(path, json.dumps({'checked': datetime.now().astimezone().isoformat(), 'nodes': rows},
+                                   indent=2) + '\n')
+
+
 def status(args):
     folder = args.folder.resolve()
     rows = inspect_status(args)
@@ -557,6 +585,8 @@ def status(args):
         print(f'{row["role"].upper()} {node["host"]}:{node["port"]} | SSH {row["ssh"]} | '
               f'firewall {row["firewall"]}')
     print('Operator files:', folder)
+    if getattr(args, 'output', None) is not None:
+        write_status(args.output, rows)
 
 
 @workspace_operation
@@ -677,16 +707,27 @@ def recovery_menu():
             print(f'COLDWIRE: {error}', file=sys.stderr)
 
 
-def lists_menu():
+def lists_menu(folder=None):
     try:
-        choice = input('1 Fetch current data (default)\n2 Use bundled snapshots\n0 Back\n> ').strip()
+        choice = input('1 Fetch current data (default)\n2 Use bundled snapshots\n'
+                       '3 Choose destination and node exclusions\n0 Back\n> ').strip()
         if choice == '0':
             return
-        if choice not in ('', '1', '2'):
-            print('Choose 1, 2 or 0.')
+        if choice not in ('', '1', '2', '3'):
+            print('Choose 1, 2, 3 or 0.')
             return
         previous = input('Folder with previous lists (Enter to skip comparison): ').strip().strip('"')
         arguments = ['--compare-with', previous] if previous else []
+        if choice == '3':
+            output = local_path('Folder for the new lists (Enter for default): ')
+            if output:
+                arguments += ['--output', str(output)]
+            if folder and regular(folder / 'operator.json') and yes('Keep A and B in the VPN? [y/N] '):
+                manifest = json.loads((folder / 'operator.json').read_text())
+                assert_operator(manifest)
+                arguments += ['--entry', manifest['ssh'][0]['host'], '--exit', manifest['ssh'][1]['host']]
+            if yes('Use bundled snapshots? [y/N] '):
+                choice = '2'
         if choice == '2':
             arguments.append('--offline')
         if update_lists.main(arguments) == update_lists.ONLINE_SOURCE_FAILED and choice != '2':
@@ -696,66 +737,187 @@ def lists_menu():
         return
 
 
-def panel(args):
-    operator = args.folder / 'operator.json'
-    while not operator.is_file():
-        print('\nCOLDWIRE\n1 Install COLDWIRE\n10 Restore from backup\n12 Update split-tunneling lists\n0 Exit')
-        try:
-            choice = input('> ').strip()
-        except EOFError:
-            return
-        if choice == '0':
-            return
-        if choice == '1':
-            args.entry = args.exit = args.entry_user = args.exit_user = None
-            args.strict_host_keys = False
-            install(args)
-        elif choice == '10':
-            recovery_menu()
-        elif choice == '12':
-            lists_menu()
+def yes(label):
+    return input(label).strip().lower() in {'y', 'yes'}
 
+
+def local_path(label):
+    value = input(label).strip().strip('"')
+    return Path(value).expanduser().absolute() if value else None
+
+
+def verify_identity(server):
+    return yes(f'{server.host}:{server.port} {server.fingerprint}\n'
+               'Does this match the SSH fingerprint in your provider console? [y/N] ')
+
+
+def replacement(args):
+    from node_replacement import replace_node
+    args.identity = verify_identity
+    output = replace_node(args)
+    print('New operator folder:', output)
+    print('Import updated VPN profiles for the new A.' if args.node == 'entry' else
+          'Use your existing COLDWIRE profiles with the new B.')
+    return output
+
+
+def files_menu(folder):
+    home = restore_backup.data_home()
+    files = [home / 'desktop.json', *(folder / name for name in ('operator.json', 'devices.json', 'known_hosts')),
+             *sorted(folder.glob('*.vpn')), *sorted((home / 'backups').glob('*.cwbackup')),
+             *sorted((home / 'backup-keys').glob('*.key.*'))]
+    paths = [path for path in files if regular(path)]
+    for index, path in enumerate(paths, 1):
+        print(f'{index:2}  {path}')
+    print('Enter a number or a path to a profile, backup, recovery key or routing list. Enter to return.')
+    answer = input('File: ').strip().strip('"')
+    if not answer:
+        return
+    if answer.isdecimal() and 1 <= int(answer) <= len(paths):
+        path = paths[int(answer) - 1]
+    else:
+        path = Path(answer).expanduser().absolute()
+        if path.suffix.lower() not in ('.vpn', '.cwbackup', '.cwkey', '.dpapi') and not path.name.endswith('.amnezia.json'):
+            raise ValueError('Choose a COLDWIRE file')
+    if not regular(path):
+        raise ValueError('Choose a regular file')
+    action = input('1 Copy to a folder\n2 Delete local file\n0 Back\n> ').strip()
+    if action == '1':
+        directory = local_path('Destination folder: ')
+        if directory is not None:
+            copy_private(path, directory / path.name)
+    elif action == '2':
+        if path.suffix in ('.cwkey', '.dpapi'):
+            print('The backup may be unusable without another recovery key.')
+        if path.name in ('operator.json', 'devices.json', 'known_hosts'):
+            print('The panel will lose installation information. The servers keep their current state.')
+        if yes(f'Delete {path.name} from this computer? [y/N] '):
+            with locked(folder):
+                path.unlink()
+
+
+def select_operator(args, folder):
+    args.folder = folder = folder.resolve()
+    settings = getattr(args, 'settings', None)
+    if settings is not None:
+        settings.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            values = json.loads(settings.read_text(encoding='utf-8')) if regular(settings) else {}
+        except ValueError:
+            values = {}
+        if not isinstance(values, dict):
+            values = {}
+        replace_private(settings, json.dumps(values | {'operator': str(folder)}, ensure_ascii=False, indent=2) + '\n')
+
+
+def panel(args):
     while True:
-        existing, _, unit, _ = panel_backends(json.loads(operator.read_text()))
-        migration = existing and unit == PILOT_SPA
-        print('\nCOLDWIRE\n1 Status\n2 List users and devices\n3 Add device and export profile\n'
-              '4 Revoke device\n5 SSH to entry\n6 SSH to exit\n7 Revoke user and all their devices\n'
-              '8 Import an AmneziaVPN profile' + ('\n9 Exit migration' if migration else '') +
-              '\n10 Restore from backup\n11 Create backup\n12 Update split-tunneling lists\n0 Exit')
         try:
+            operator = args.folder / 'operator.json'
+            installed = regular(operator)
+            existing, unit = False, None
+            if installed:
+                try:
+                    manifest = json.loads(operator.read_text())
+                    assert_operator(manifest)
+                    existing, _, unit, _ = panel_backends(manifest)
+                except (OSError, ValueError, TypeError, KeyError) as error:
+                    print(f'COLDWIRE: Cannot read the operator folder: {error}', file=sys.stderr)
+                    installed = False
+            migration = existing and unit == PILOT_SPA
+            can_replace = installed and not existing and unit != PILOT_SPA
+            print('\nCOLDWIRE')
+            if installed:
+                print('1 Status\n2 List users and devices\n3 Add device and export profile\n'
+                      '4 Revoke device\n5 SSH to entry\n6 SSH to exit\n7 Revoke user and all their devices\n'
+                      '8 Import an AmneziaVPN profile' + ('\n9 Exit migration' if migration else ''))
+                print('11 Create backup\n14 Save status report\n17 New installation')
+                if can_replace:
+                    print('18 Replace A or B')
+            else:
+                print('1 Install COLDWIRE')
+            print('10 Restore from backup\n12 Update split-tunneling lists\n'
+                  '13 Open operator folder\n15 Copy or delete files\n0 Exit')
+            print('Operator folder:', args.folder)
             choice = input('> ').strip()
-        except EOFError:
-            return
-        try:
             if choice == '0':
                 return
-            if choice == '1':
-                status(args)
-            elif choice in ('2', '3', '4', '7'):
+            if choice == '13':
+                folder = local_path('Operator folder: ')
+                if folder:
+                    assert_operator(json.loads((folder / 'operator.json').read_text()))
+                    select_operator(args, folder)
+            elif choice == '15':
+                files_menu(args.folder)
+            elif (choice == '1' and not installed) or (choice == '17' and installed):
+                destination = local_path('New operator folder: ' if installed else
+                                         f'New operator folder (Enter for {args.folder}): ')
+                if destination is None and not installed:
+                    destination = args.folder
+                if destination is not None:
+                    setup = argparse.Namespace(**vars(args))
+                    setup.folder, setup.strict_host_keys = destination, True
+                    setup.entry = setup.exit = setup.entry_user = setup.exit_user = None
+                    install(setup)
+                    select_operator(args, destination)
+            elif choice in ('1', '14') and installed:
+                output = local_path('New JSON report file: ') if choice == '14' else None
+                if choice == '1' or output:
+                    status(argparse.Namespace(folder=args.folder, output=output))
+            elif choice in ('2', '3', '4', '7') and installed:
                 args.action, args.name = {'2': 'list', '3': 'add', '4': 'revoke', '7': 'revoke-user'}[choice], None
-                args.user = input('User name (Enter to use the device name): ').strip() if choice == '3' else None
-                manage(args)
-            elif choice in ('5', '6'):
+                args.user = None
+                if choice == '3':
+                    args.name = input('Device name: ').strip()
+                    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,47}', args.name):
+                        raise ValueError('Use 1–48 ASCII letters, digits, _ or -')
+                    args.user = input('User name (Enter to use the device name): ').strip()
+                    stored = args.folder / (args.name + '.vpn')
+                    destination = local_path(f'Save profile as (Enter for {stored}): ') or stored
+                    _, message = issue_and_export(lambda: manage(args), stored, destination)
+                    print(message)
+                elif choice == '2':
+                    manage(args)
+                else:
+                    args.name = input('User name: ' if choice == '7' else 'Device name: ').strip()
+                    if args.name and yes(f'Revoke access for {args.name}? [y/N] '):
+                        manage(args)
+            elif choice in ('5', '6') and installed:
                 args.node = 'entry' if choice == '5' else 'exit'
                 args.remote_command = []
                 ssh(args)
-            elif choice == '8':
-                args.source = args.name = args.user = args.output = args.client_profile = None
-                import_profile(args)
+            elif choice == '8' and installed:
+                args.source = args.output = args.client_profile = None
+                args.name = input('Device name: ').strip()
+                if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,47}', args.name):
+                    raise ValueError('Use 1–48 ASCII letters, digits, _ or -')
+                args.user = input('User name (Enter to use the device name): ').strip()
+                stored = args.folder / (args.name + '-coldwire.vpn')
+                destination = local_path(f'Save profile as (Enter for {stored}): ') or stored
+                _, message = issue_and_export(lambda: import_profile(args), stored, destination)
+                print(message)
             elif choice == '9' and migration:
                 migration_menu(args.folder)
             elif choice == '10':
                 recovery_menu()
-            elif choice == '11':
+            elif choice == '11' and installed:
                 path = input('Backup folder (Enter for the local backup folder): ').strip().strip('"')
                 portable = os.name == 'nt' and input('Use a portable recovery key? [y/N] ').strip().lower() in ('y', 'yes')
                 backup_action(argparse.Namespace(folder=args.folder, to=Path(path) if path else None,
                                                   portable_key=portable))
             elif choice == '12':
-                lists_menu()
+                lists_menu(args.folder)
+            elif choice == '18' and can_replace:
+                node = {'a': 'entry', 'b': 'exit'}.get(input('Replace A (entry) or B (exit)? ').strip().lower())
+                if node:
+                    print('A replacement requires updated profiles. After switching B, reconnect with the same profile if needed.')
+                    destination = local_path('New operator folder: ')
+                    if destination and yes('Configure and switch the relay to the replacement? [y/N] '):
+                        options = {'node': node, 'to': destination, node: None, node + '_user': None}
+                        select_operator(args, replacement(argparse.Namespace(**(vars(args) | options))))
         except (EOFError, KeyboardInterrupt):
             return
-        except (*PANEL_ERRORS, *RECOVERY_ERRORS) as error:
+        except (*PANEL_ERRORS, *RECOVERY_ERRORS, subprocess.CalledProcessError) as error:
             print(f'COLDWIRE: {error}', file=sys.stderr)
 
 
@@ -763,9 +925,18 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     default = ROOT / 'private/coldwire-installation'
-    installed = restore_backup.data_home() / 'access-panel'
+    home = restore_backup.data_home()
+    installed = home / 'access-panel'
     if not (default / 'operator.json').is_file() and (installed / 'operator.json').is_file():
         default = installed
+    settings = home / 'desktop.json'
+    if regular(settings):
+        try:
+            saved = Path(json.loads(settings.read_text(encoding='utf-8'))['operator'])
+            if regular(saved / 'operator.json'):
+                default = saved
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
     parser.add_argument('--folder', type=Path, default=default)
     parser.add_argument('--allow-private-endpoint', action='store_true', help='Allow local VM/LAN addresses for setup')
     commands = parser.add_subparsers(dest='command')
@@ -775,6 +946,7 @@ def main():
     for role in ('entry', 'exit'):
         setup.add_argument('--' + role)
         setup.add_argument('--' + role + '-user')
+        setup.add_argument('--' + role + '-fingerprint')
     users = commands.add_parser('manage')
     users.add_argument('action', nargs='?', choices=('add', 'revoke', 'revoke-user', 'list'))
     users.add_argument('name', nargs='?')
@@ -782,7 +954,14 @@ def main():
     login = commands.add_parser('ssh')
     login.add_argument('node', choices=('entry', 'exit'))
     login.add_argument('remote_command', nargs=argparse.REMAINDER)
-    commands.add_parser('status')
+    commands.add_parser('status').add_argument('--output', type=Path)
+    replace = commands.add_parser('replace-node', help='Move A or B to a clean native server')
+    replace.add_argument('node', choices=('entry', 'exit'))
+    replace.add_argument('--to', required=True, type=Path, help='New operator folder')
+    for role in ('entry', 'exit'):
+        replace.add_argument('--' + role)
+        replace.add_argument('--' + role + '-user')
+        replace.add_argument('--' + role + '-fingerprint')
     migration = commands.add_parser('import-profile', help='Enroll an existing AmneziaWG peer and export its COLDWIRE profile')
     migration.add_argument('source', type=Path)
     migration.add_argument('name')
@@ -798,9 +977,10 @@ def main():
     backup.add_argument('--portable-key', action='store_true', help='Protect the recovery key with a passphrase instead of Windows DPAPI')
     update_lists.parser_options(commands.add_parser('update-lists', help='Generate the two AmneziaVPN split-tunneling lists'))
     args = parser.parse_args()
+    args.settings = settings
     try:
         return {None: panel, 'install': install, 'manage': manage, 'ssh': ssh, 'status': status,
-                'import-profile': import_profile, 'migrate-exit': migrate_exit,
+                'import-profile': import_profile, 'migrate-exit': migrate_exit, 'replace-node': replacement,
                 'restore': restore_action, 'backup': backup_action, 'update-lists': update_lists.generate}[args.command](args)
     except (*PANEL_ERRORS, *RECOVERY_ERRORS, subprocess.CalledProcessError) as error:
         parser.exit(1, f'COLDWIRE: {type(error).__name__}: {error}\n')

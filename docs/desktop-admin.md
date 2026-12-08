@@ -26,6 +26,14 @@ To manage an existing installation, click **Открыть папку опера
 
 For older installations with pilot SPA and a Docker exit, use **Перенести B на systemd**. Once it starts, verify SSH and an existing VPN profile within ten minutes. Use **Подтвердить** after those checks or **Откатить** to restore the previous configuration. New installations use native AmneziaWG on B.
 
+## Replace A or B
+
+Open **Nodes A and B** and choose the node to replace. Enter the SSH details for a clean server and choose a new operator folder. Confirm the SSH fingerprint against your provider's console. Keep both existing servers online during the operation.
+
+After replacing A, import the updated `.vpn` files from the new operator folder. For profiles you saved elsewhere, use **Import .vpn** with the existing device name to export an updated copy. Replacing B preserves the AmneziaWG server key and peer addresses, so existing COLDWIRE profiles work with the same A.
+
+The desktop and console panels use the same procedure. [Requirements and rollback](access-panel.md#replace-a-or-b)
+
 ## Issue a profile and manage access
 
 - In **Пользователи**, click **Добавить устройство**, enter the user and device names, then choose where to save the `.vpn` file. Canceling the save dialog cancels device creation. The user and device names can use Latin letters, digits, hyphens and underscores.
@@ -46,6 +54,8 @@ Select a row in **Файлы и копии** to copy it to a destination folder 
 In **Маршруты**, choose the output folder and generate both `ru-direct` and `ru-services`. The app can compare the new lists with a previous pair. When network sources are unavailable, it can use the bundled snapshot. Import the generated files into the VPN client. [How the lists work](lists.md)
 
 ## Virtual lab checks
+
+In Ubuntu 22.04 VMs with one vCPU and 1 GiB of RAM, we replaced B from the console and A from the desktop panel. The existing `.vpn` worked after the B switch. The updated profile connected through the new A and carried TCP traffic through the new exit. A rollback timer and a reboot each restored the previous relay configuration and SSH access in separate tests.
 
 The test ran on three Ubuntu 22.04 VMs with one vCPU and 1 GiB of RAM each. The app installed A and B from the operator VM, verified their SSH fingerprints and saved a status report. A newly issued `.vpn` completed an AmneziaWG handshake through A using SPA. After revocation, the test checked that the AWG peers were gone on B and their SPA keys were gone on A.
 
