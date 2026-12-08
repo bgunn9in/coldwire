@@ -27,20 +27,27 @@ import paramiko
 import coldwire_access as panel
 from deploy import fingerprint
 from desktop_files import copy_private, issue_and_export, regular
-from desktop_icons import icon
+from desktop_icons import icon, tint
+from desktop_theme import DARK, LIGHT, ON_HIGHLIGHT, native_title_bar, system_dark
+from desktop_tooltips import Tooltips
 from exit_config import replace_private, write_private
 from operator_lock import locked
 import restore_backup
 import update_lists
 
 
-BG, SURFACE, EDGE = '#070d13', '#0e1922', '#2d4653'
-TEXT, MUTED, MINT, BLUE = '#e6f1f5', '#a5bac5', '#66dbb2', '#67b7ff'
-RED, AMBER = '#ff929c', '#ffc675'
 PAGES = (
     ('nodes', 'Узлы A и B'), ('users', 'Пользователи'), ('files', 'Файлы и копии'),
     ('routes', 'Маршруты'), ('log', 'Журнал'), ('settings', 'Настройки'),
 )
+PAGE_HINTS = {
+    'nodes': 'Установка COLDWIRE, проверка A и B и подключение по SSH.',
+    'users': 'Выдача и импорт профилей. Отзыв доступа для устройства или пользователя.',
+    'files': 'Локальные профили, настройки и зашифрованные резервные копии.',
+    'routes': 'Создание и сравнение списков адресов, которые клиент открывает напрямую.',
+    'log': 'Ход и результат операций за текущий сеанс приложения.',
+    'settings': 'Выбор папки оператора и расположение настроек панели.',
+}
 DEVICE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,47}')
 VPN_FILES = [('Профиль VPN', '*.vpn')]
 BACKUP_FILES = [('Резервная копия COLDWIRE', '*.cwbackup')]
@@ -51,19 +58,22 @@ class Canceled(Exception):
 
 
 class Form(simpledialog.Dialog):
-    def __init__(self, parent, title, fields, hint=''):
+    def __init__(self, parent, title, fields, hint='', *, tips, palette):
         self.fields, self.hint, self.result = fields, hint, None
+        self.tips, self.palette = tips, palette
         super().__init__(parent, title)
 
     def body(self, frame):
-        self.configure(bg=BG)
-        frame.configure(bg=SURFACE)
+        self.configure(bg=self.palette.canvas)
+        frame.configure(bg=self.palette.canvas)
+        self.after_idle(lambda: native_title_bar(self, self.palette is DARK))
         if self.hint:
             ttk.Label(frame, text=self.hint, wraplength=480).grid(row=0, columnspan=2, sticky='w', pady=(4, 12))
         self.entries = {}
-        for row, (key, label, initial, hide) in enumerate(self.fields, 1):
+        for row, (key, label, initial, hide, help_text) in enumerate(self.fields, 1):
             ttk.Label(frame, text=label).grid(row=row, column=0, sticky='w', padx=(4, 12), pady=4)
             entry = ttk.Entry(frame, width=35, show='•' if hide else '')
+            self.tips.attach(entry, help_text)
             entry.insert(0, initial)
             entry.grid(row=row, column=1, sticky='ew', pady=4)
             self.entries[key] = entry
@@ -72,8 +82,12 @@ class Form(simpledialog.Dialog):
     def buttonbox(self):
         buttons = ttk.Frame(self, padding=(12, 4, 12, 12))
         buttons.pack(fill='x')
-        ttk.Button(buttons, text='Отмена', command=self.cancel).pack(side='right', padx=4)
-        ttk.Button(buttons, text='Продолжить', style='Primary.TButton', command=self.ok).pack(side='right')
+        cancel = ttk.Button(buttons, text='Отмена', command=self.cancel)
+        self.tips.attach(cancel, 'Закрыть окно без применения введённых данных. Также работает Esc.')
+        cancel.pack(side='right', padx=4)
+        proceed = ttk.Button(buttons, text='Продолжить', style='Primary.TButton', command=self.ok)
+        self.tips.attach(proceed, 'Принять введённые данные и перейти к следующему шагу. Также работает Enter.')
+        proceed.pack(side='right')
         self.bind('<Return>', self.ok)
         self.bind('<Escape>', self.cancel)
 
@@ -113,19 +127,21 @@ class Admin:
         self.running, self.page = False, 'nodes'
         self.status_rows, self.records, self.manifest = {}, {}, {}
         self.files, self.log = {}, []
+        self.tips = Tooltips(root)
         self.prefs_path = home / 'desktop.json'
         self.prefs = {'backup_folders': [], 'list_folders': [], 'export_files': []}
         self.folder = folder
         root.title('COLDWIRE Admin')
         root.geometry('1100x720')
         root.minsize(890, 600)
-        root.configure(bg=BG)
         root.protocol('WM_DELETE_WINDOW', self.close)
-        self.theme()
-        self.icons = {name: icon(root, name, 2) for name, _ in PAGES}
-        self.icons.update({name: icon(root, name) for name in ('copy', 'restore', 'archive', 'delete')})
-        self.mark = icon(root, 'app', 3)
+        self.dark = system_dark()
+        self.palette = DARK if self.dark else LIGHT
+        self.icons = {name: icon(root, name, 2, ink=self.palette.ink) for name, _ in PAGES}
+        self.icons.update({name: icon(root, name, ink=self.palette.ink) for name in ('copy', 'restore', 'archive', 'delete')})
+        self.mark = icon(root, 'app', 3, ink=self.palette.ink)
         root.iconphoto(True, self.mark)
+        self.theme()
         self.notice = tk.StringVar(value='Готово')
         self.context = tk.StringVar(value='')
         self.build()
@@ -145,41 +161,94 @@ class Admin:
                     self.folder = candidate
                     break
         self.show('nodes')
+        root.after_idle(lambda: native_title_bar(root, self.dark))
         root.after(40, self.drain)
+        root.after(3000, self.poll_theme)
 
     def theme(self):
+        c = self.palette
         style = ttk.Style(self.root)
         style.theme_use('clam')
-        style.configure('.', background=SURFACE, foreground=TEXT, font=('TkDefaultFont', 10))
-        style.configure('TFrame', background=BG)
-        style.configure('Surface.TFrame', background=SURFACE)
-        style.configure('TLabel', background=BG)
-        style.configure('Brand.TLabel', background=SURFACE, font=('TkFixedFont', 17, 'bold'))
-        style.configure('Muted.TLabel', foreground=MUTED)
+        style.configure('.', background=c.surface, foreground=c.text, font=('TkDefaultFont', 10))
+        style.map('.', background=[('disabled', c.surface), ('active', c.hover)],
+                  foreground=[('disabled', c.muted)])
+        style.configure('TFrame', background=c.canvas)
+        style.configure('Surface.TFrame', background=c.surface)
+        style.configure('TLabel', background=c.canvas)
+        style.configure('Brand.TLabel', background=c.surface, font=('TkFixedFont', 17, 'bold'))
+        style.configure('Muted.TLabel', foreground=c.muted)
+        style.configure('Surface.Muted.TLabel', background=c.surface)
         style.configure('Title.TLabel', font=('TkDefaultFont', 19, 'bold'))
-        style.configure('Status.TLabel', background=SURFACE, foreground=MINT)
-        style.configure('TButton', background=SURFACE, bordercolor=EDGE, lightcolor=EDGE,
-                        darkcolor=EDGE, focuscolor=BLUE, padding=(9, 6), anchor='center')
-        style.map('TButton', background=[('pressed', EDGE), ('active', '#142631')],
-                  foreground=[('disabled', MUTED)])
-        style.configure('Primary.TButton', background='#15535d')
-        style.map('Primary.TButton', background=[('active', '#1d6975')])
-        style.configure('Danger.TButton', foreground=RED)
+        style.configure('Status.TLabel', background=c.surface, foreground=c.green)
+        style.configure('Tooltip.TLabel', background=c.surface, bordercolor=c.blue, foreground=c.text)
+        style.configure('TButton', background=c.surface, bordercolor=c.edge, lightcolor=c.edge,
+                        darkcolor=c.edge, focuscolor=c.blue, focussolid=True, padding=(9, 6), anchor='center')
+        style.map('TButton', background=[('pressed', c.edge), ('active', c.hover), ('disabled', c.canvas)],
+                  bordercolor=[('focus', c.blue)], lightcolor=[('focus', c.blue)], darkcolor=[('focus', c.blue)],
+                  foreground=[('disabled', c.muted)])
+        for marked_style in ('Primary.TButton', 'Current.Nav.TButton'):
+            style.configure(marked_style, background=c.highlight, foreground=ON_HIGHLIGHT,
+                            focuscolor=ON_HIGHLIGHT)
+            style.map(marked_style, background=[('disabled', c.canvas), ('pressed', c.highlight_hover),
+                                                ('active', c.highlight_hover)])
+        style.configure('Danger.TButton', foreground=c.red)
         style.configure('Nav.TButton', anchor='w', padding=(10, 9))
-        style.configure('Current.Nav.TButton', background='#15535d')
-        style.configure('TEntry', fieldbackground=BG, insertcolor=TEXT, bordercolor=EDGE)
-        style.map('TEntry', bordercolor=[('focus', BLUE)])
-        style.configure('Treeview', background=SURFACE, fieldbackground=SURFACE, bordercolor=EDGE,
-                        rowheight=32)
-        style.configure('Treeview.Heading', background='#142631', foreground=MUTED)
-        style.map('Treeview', background=[('selected', '#15535d')], foreground=[('selected', TEXT)])
+        style.configure('TCheckbutton', background=c.canvas, foreground=c.text, padding=(5, 4),
+                        indicatorbackground=c.surface, indicatorforeground=ON_HIGHLIGHT,
+                        upperbordercolor=c.edge, lowerbordercolor=c.edge,
+                        indicatormargin=(1, 0, 7, 0), indicatorsize=14, focuscolor=c.blue, focussolid=True)
+        style.map('TCheckbutton', background=[('disabled', c.canvas), ('pressed', c.edge), ('active', c.hover)],
+                  indicatorbackground=[('disabled', c.hover), ('selected', c.highlight), ('active', c.hover)],
+                  indicatorforeground=[('disabled', c.muted)], foreground=[('disabled', c.muted)])
+        style.configure('TEntry', fieldbackground=c.surface, insertcolor=c.text, bordercolor=c.edge,
+                        lightcolor=c.edge, selectbackground=c.highlight, selectforeground=ON_HIGHLIGHT)
+        style.map('TEntry', bordercolor=[('focus', c.blue)], lightcolor=[('focus', c.blue)],
+                  fieldbackground=[('disabled', c.canvas), ('readonly', c.hover)])
+        style.configure('Treeview', background=c.surface, fieldbackground=c.surface, bordercolor=c.edge,
+                        lightcolor=c.edge, focuscolor=c.blue, focussolid=True, rowheight=32)
+        style.configure('Treeview.Heading', background=c.hover, foreground=c.muted,
+                        bordercolor=c.edge, lightcolor=c.edge, darkcolor=c.edge)
+        style.map('Treeview', background=[('selected', c.highlight)], foreground=[('selected', ON_HIGHLIGHT)],
+                  focuscolor=[('selected', ON_HIGHLIGHT)], bordercolor=[('focus', c.blue)],
+                  lightcolor=[('focus', c.blue)])
+        style.configure('Vertical.TScrollbar', troughcolor=c.canvas, background=c.hover, bordercolor=c.edge,
+                        lightcolor=c.edge, darkcolor=c.edge, arrowcolor=c.muted, gripcount=0)
+        style.map('Vertical.TScrollbar', background=[('pressed', c.highlight), ('active', c.edge)])
+        self.repaint(self.root)
+
+    def repaint(self, widget):
+        c = self.palette
+        if isinstance(widget, (tk.Tk, tk.Toplevel, tk.Frame)):
+            widget.configure(bg=c.canvas)
+            if isinstance(widget, (tk.Tk, tk.Toplevel)):
+                native_title_bar(widget, self.dark)
+        elif isinstance(widget, tk.Text):
+            widget.configure(background=c.surface, foreground=c.text, selectbackground=c.highlight,
+                             selectforeground=ON_HIGHLIGHT, highlightcolor=c.blue, highlightbackground=c.edge)
+        for child in widget.winfo_children():
+            self.repaint(child)
+
+    def poll_theme(self):
+        Thread(target=lambda: self.events.put(('theme', system_dark())), daemon=True).start()
+
+    def apply_theme(self, dark):
+        if dark == self.dark:
+            return
+        self.tips.hide()
+        self.dark = dark
+        self.palette = DARK if dark else LIGHT
+        self.theme()
+        for name, image in self.icons.items():
+            ink = DARK.ink if name == self.page else self.palette.ink
+            tint(image, name, 2 if name in PAGE_HINTS else 1, ink)
+        tint(self.mark, 'app', 3, self.palette.ink)
 
     def build(self):
         header = ttk.Frame(self.root, style='Surface.TFrame', padding=(17, 10))
         header.pack(fill='x')
         ttk.Label(header, text='COLDWIRE', image=self.mark, compound='left',
                   style='Brand.TLabel').pack(side='left')
-        ttk.Label(header, text='Панель управления', background=SURFACE, foreground=MUTED).pack(side='left', padx=16)
+        ttk.Label(header, text='Панель управления', style='Surface.Muted.TLabel').pack(side='left', padx=16)
         body = ttk.Frame(self.root)
         body.pack(fill='both', expand=True)
         nav = ttk.Frame(body, style='Surface.TFrame', padding=(9, 15))
@@ -188,14 +257,19 @@ class Admin:
         for name, label in PAGES:
             button = ttk.Button(nav, text='  ' + label, image=self.icons[name], compound='left',
                                 style='Nav.TButton', width=19, command=lambda name=name: self.show(name))
+            self.tips.attach(button, PAGE_HINTS[name])
             button.pack(fill='x', pady=2)
             self.navigation[name] = button
         self.content = ttk.Frame(body, padding=(21, 17))
         self.content.pack(side='left', fill='both', expand=True)
         status = ttk.Frame(self.root, style='Surface.TFrame', padding=(15, 7))
         status.pack(fill='x')
-        ttk.Label(status, textvariable=self.notice, style='Status.TLabel').pack(side='left')
-        ttk.Label(status, textvariable=self.context, background=SURFACE, foreground=MUTED).pack(side='right')
+        notice = ttk.Label(status, textvariable=self.notice, style='Status.TLabel')
+        self.tips.attach(notice, 'Текущая операция или результат последнего действия. Подробности есть в журнале.')
+        notice.pack(side='left')
+        context = ttk.Label(status, textvariable=self.context, style='Surface.Muted.TLabel')
+        self.tips.attach(context, 'Активная папка оператора. Путь и выбор другой папки доступны в настройках.')
+        context.pack(side='right')
 
     def record(self, message):
         self.log.append(f'{datetime.now():%H:%M:%S}  {message}')
@@ -230,18 +304,22 @@ class Admin:
         self.context.set(label)
 
     def show(self, page):
+        self.tips.hide()
         self.page = page
         self.reload()
         for name, button in self.navigation.items():
-            button.configure(style='Current.Nav.TButton' if name == page else 'Nav.TButton')
+            current = name == page
+            button.configure(style='Current.Nav.TButton' if current else 'Nav.TButton')
+            tint(self.icons[name], name, 2, DARK.ink if current else self.palette.ink)
         for child in self.content.winfo_children():
             child.destroy()
         ttk.Label(self.content, text=dict(PAGES)[page], style='Title.TLabel').pack(anchor='w', pady=(0, 10))
         getattr(self, page + '_page')()
 
-    def button(self, row, label, command, style='TButton', picture=None, enabled=True):
+    def button(self, row, label, command, style='TButton', picture=None, enabled=True, *, hint):
         button = ttk.Button(row, text=label, command=lambda: self.safe(command), style=style,
                             image=self.icons.get(picture, ''), compound='left')
+        self.tips.attach(button, hint)
         button.pack(side='left', padx=(0, 7), pady=4)
         if not enabled:
             button.state(['disabled'])
@@ -252,11 +330,13 @@ class Admin:
         frame.pack(fill='x', pady=3)
         return frame
 
-    def table(self, columns):
+    def table(self, columns, hint):
         frame = ttk.Frame(self.content)
         frame.pack(fill='both', expand=True, pady=(8, 2))
         tree = ttk.Treeview(frame, columns=tuple(k for k, _, _ in columns), show='headings', selectmode='browse')
         scrollbar = ttk.Scrollbar(frame, orient='vertical', command=tree.yview)
+        self.tips.attach(tree, hint)
+        self.tips.attach(scrollbar, 'Прокрутите таблицу, чтобы увидеть остальные строки.')
         tree.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side='right', fill='y')
         tree.pack(side='left', fill='both', expand=True)
@@ -286,7 +366,7 @@ class Admin:
             raise Canceled()
 
     def form(self, title, fields, hint=''):
-        result = Form(self.root, title, fields, hint).result
+        result = Form(self.root, title, fields, hint, tips=self.tips, palette=self.palette).result
         if result is None:
             raise Canceled()
         return result
@@ -299,7 +379,8 @@ class Admin:
 
     def new_folder(self, title, initial):
         directory = self.choose(filedialog.askdirectory, title=title, mustexist=True)
-        name = self.form(title, [('name', 'Имя новой папки', initial, False)])['name'].strip()
+        name = self.form(title, [('name', 'Имя новой папки', initial, False,
+                                  'Имя каталога внутри выбранной папки. Укажите свободное имя без разделителей пути.')])['name'].strip()
         if not name or Path(name).name != name or name in ('.', '..') or any(c in name for c in '/\\:'):
             raise ValueError('Укажите имя папки без разделителей пути.')
         destination = directory / name
@@ -313,7 +394,15 @@ class Admin:
         return result.result()
 
     def prompt(self, label):
-        return self.ask_on_main(lambda: self.form('Пароль', [('value', label, '', True)])['value'])
+        if label.startswith('New recovery passphrase'):
+            hint = 'Укажите новый пароль для переносимого ключа. Нужно не меньше 16 символов.'
+        elif label.startswith('Repeat recovery passphrase'):
+            hint = 'Повторите пароль, который только что задали для переносимого ключа.'
+        elif label.startswith('Recovery passphrase'):
+            hint = 'Введите пароль, который защищает выбранный ключ восстановления.'
+        else:
+            hint = 'Введите пароль sudo для указанного узла.'
+        return self.ask_on_main(lambda: self.form('Пароль', [('value', label, '', True, hint)])['value'])
 
     def report(self, text):
         self.events.put(('log', text))
@@ -344,6 +433,10 @@ class Admin:
                     continue
                 if kind == 'log':
                     self.record(value)
+                    continue
+                if kind == 'theme':
+                    self.apply_theme(value)
+                    self.root.after(3000, self.poll_theme)
                     continue
                 self.running = False
                 if kind == 'error':
@@ -383,16 +476,23 @@ class Admin:
             ttk.Label(self.content, text='Установите COLDWIRE на два сервера или откройте существующую папку оператора.',
                       style='Muted.TLabel', wraplength=570).pack(anchor='w', pady=(3, 12))
             actions = self.row()
-            self.button(actions, 'Новая установка', self.install, 'Primary.TButton')
-            self.button(actions, 'Открыть папку оператора', self.open_operator)
+            self.button(actions, 'Новая установка', self.install, 'Primary.TButton',
+                        hint='Настроить новый вход A и выход B. Понадобятся данные SSH обоих серверов.')
+            self.button(actions, 'Открыть папку оператора', self.open_operator,
+                        hint='Открыть уже настроенную установку. Выберите папку с файлом operator.json.')
             return
         actions = self.row()
-        self.button(actions, 'Проверить узлы', self.refresh_status, 'Primary.TButton')
-        self.button(actions, 'SSH на A', lambda: self.ssh('entry'))
-        self.button(actions, 'SSH на B', lambda: self.ssh('exit'))
-        self.button(actions, 'Сохранить отчёт', self.save_status, enabled=bool(self.status_rows))
+        self.button(actions, 'Проверить узлы', self.refresh_status, 'Primary.TButton',
+                    hint='Обновить состояние SSH и брандмауэра на A и B.')
+        self.button(actions, 'SSH на A', lambda: self.ssh('entry'),
+                    hint='Открыть терминал на входном узле A с ключом оператора.')
+        self.button(actions, 'SSH на B', lambda: self.ssh('exit'),
+                    hint='Открыть терминал на выходном узле B. SSH проходит через A.')
+        self.button(actions, 'Сохранить отчёт', self.save_status, enabled=bool(self.status_rows),
+                    hint='Сохранить результат в JSON без адресов и ключей. Сначала нажмите «Проверить узлы».')
         table = self.table((('role', 'Узел', 115), ('host', 'Адрес SSH', 160),
-                            ('ssh', 'SSH', 115), ('firewall', 'Брандмауэр', 200)))
+                            ('ssh', 'SSH', 115), ('firewall', 'Брандмауэр', 200)),
+                           'Адреса управления и результаты последней проверки SSH и брандмауэра.')
         firewall = {'confirmed': 'Подтверждён', 'staged': 'Ожидает подтверждения', 'missing': 'Правила отсутствуют'}
         for entry in self.manifest['ssh']:
             role = entry['role']
@@ -403,11 +503,15 @@ class Admin:
         existing, native, unit, _ = panel.panel_backends(self.manifest)
         if existing and unit == panel.PILOT_SPA:
             actions = self.row()
-            self.button(actions, 'Состояние миграции B', lambda: self.migrate('status'))
+            self.button(actions, 'Состояние миграции B', lambda: self.migrate('status'),
+                        hint='Узнать, какой сервис работает на B и ждёт ли перенос подтверждения.')
             if native is None:
-                self.button(actions, 'Перенести B на systemd', lambda: self.migrate('stage'))
-                self.button(actions, 'Подтвердить', lambda: self.migrate('confirm'))
-                self.button(actions, 'Откатить', lambda: self.migrate('rollback'), 'Danger.TButton')
+                self.button(actions, 'Перенести B на systemd', lambda: self.migrate('stage'),
+                            hint='Запустить перенос старой установки B на systemd с автоматическим откатом через 10 минут.')
+                self.button(actions, 'Подтвердить', lambda: self.migrate('confirm'),
+                            hint='Закрепить перенос после проверки SSH и уже выданного VPN-профиля.')
+                self.button(actions, 'Откатить', lambda: self.migrate('rollback'), 'Danger.TButton',
+                            hint='Вернуть прежнюю конфигурацию B, пока перенос ждёт подтверждения.')
 
     def choose_operator(self, folder):
         if not regular(folder / 'operator.json'):
@@ -423,9 +527,12 @@ class Admin:
     def install(self):
         fields = []
         for prefix, role in (('entry', 'Вход A'), ('exit', 'Выход B')):
-            fields += [(prefix, f'{role} · IPv4[:порт SSH]', '', False),
-                       (prefix + '_user', f'{role} · логин', 'root', False),
-                       (prefix + '_password', f'{role} · пароль', '', True)]
+            fields += [(prefix, f'{role} · IPv4[:порт SSH]', '', False,
+                        'IPv4 узла для установки. Если SSH слушает на другом порту, добавьте его через двоеточие.'),
+                       (prefix + '_user', f'{role} · логин', 'root', False,
+                        'Имя учётной записи SSH с доступом root или sudo.'),
+                       (prefix + '_password', f'{role} · пароль', '', True,
+                        'Пароль для этой учётной записи. Панель отправит его после подтверждения ключа SSH.')]
         values = self.form('Установка COLDWIRE', fields, 'Если порт SSH не указан, используется 22.')
         if any(not value for value in values.values()):
             raise ValueError('Заполните адрес, логин и пароль для обоих серверов.')
@@ -478,19 +585,25 @@ class Admin:
     def users_page(self):
         actions = self.row()
         active = bool(self.manifest)
-        self.button(actions, 'Добавить устройство', self.add_device, 'Primary.TButton', enabled=active)
-        self.button(actions, 'Импорт .vpn', self.import_device, enabled=active)
+        self.button(actions, 'Добавить устройство', self.add_device, 'Primary.TButton', enabled=active,
+                    hint='Создать ключ и профиль нового устройства. Сначала панель спросит, куда сохранить .vpn.')
+        self.button(actions, 'Импорт .vpn', self.import_device, enabled=active,
+                    hint='Добавить в панель существующий пир на B и сохранить профиль COLDWIRE.')
         actions = self.row()
-        self.button(actions, 'Отозвать устройство', lambda: self.revoke(False), 'Danger.TButton', enabled=active)
-        self.button(actions, 'Отозвать всё у пользователя', lambda: self.revoke(True), 'Danger.TButton', enabled=active)
-        self.users = self.table((('user', 'Пользователь', 190), ('device', 'Устройство', 185), ('file', 'Локальный профиль', 250)))
+        self.button(actions, 'Отозвать устройство', lambda: self.revoke(False), 'Danger.TButton', enabled=active,
+                    hint='Закрыть VPN-доступ для устройства из выбранной строки.')
+        self.button(actions, 'Отозвать всё у пользователя', lambda: self.revoke(True), 'Danger.TButton', enabled=active,
+                    hint='Закрыть VPN-доступ для всех устройств пользователя из выбранной строки.')
+        self.users = self.table((('user', 'Пользователь', 190), ('device', 'Устройство', 185), ('file', 'Локальный профиль', 250)),
+                                'Выберите строку устройства мышью или стрелками, чтобы указать, чей доступ отозвать.')
         for device, record in sorted(self.records.items(), key=lambda item: (item[1]['user'], item[0])):
             profiles = (device + '.vpn', device + '-coldwire.vpn')
             profile = next((name for name in profiles if regular(self.folder / name)), 'Файл отсутствует')
             self.users.insert('', 'end', iid=device, values=(record['user'], device, profile))
 
     def device_fields(self):
-        fields = [('user', 'Пользователь', '', False), ('name', 'Устройство', '', False)]
+        fields = [('user', 'Пользователь', '', False, 'Имя владельца. Под одним именем можно зарегистрировать несколько устройств.'),
+                  ('name', 'Устройство', '', False, 'Уникальное имя устройства. Оно используется и в имени профиля .vpn.')]
         result = self.form('Пользователь и устройство', fields, 'Используйте 1–48 латинских букв, цифр, дефисов или подчёркиваний. Первым символом должна быть буква или цифра.')
         result = {key: value.strip() for key, value in result.items()}
         if not all(DEVICE_NAME.fullmatch(value) for value in result.values()):
@@ -548,14 +661,21 @@ class Admin:
 
     def files_page(self):
         actions = self.row()
-        self.button(actions, 'Создать копию A и B', self.backup, 'Primary.TButton', 'archive', bool(self.manifest))
-        self.button(actions, 'Открыть архив…', self.open_backup, picture='restore')
-        self.button(actions, 'Добавить папку копий', self.add_backup_folder)
+        self.button(actions, 'Создать копию A и B', self.backup, 'Primary.TButton', 'archive', bool(self.manifest),
+                    hint='Сохранить зашифрованную копию обоих узлов и папки оператора. Понадобится доступ к A и B.')
+        self.button(actions, 'Открыть архив…', self.open_backup, picture='restore',
+                    hint='Выбрать файл .cwbackup, чтобы проверить его, восстановить папку оператора или извлечь файлы узлов.')
+        self.button(actions, 'Добавить папку копий', self.add_backup_folder,
+                    hint='Показать в таблице архивы .cwbackup из ещё одной локальной папки.')
         actions = self.row()
-        self.button(actions, 'Копировать в…', self.copy_file, picture='copy')
-        self.button(actions, 'Удалить локально', self.delete_file, 'Danger.TButton', 'delete')
-        self.button(actions, 'Проверить или восстановить', self.backup_selected, picture='restore')
-        self.file_table = self.table((('kind', 'Тип', 150), ('name', 'Файл', 240), ('folder', 'Папка', 340)))
+        self.button(actions, 'Копировать в…', self.copy_file, picture='copy',
+                    hint='Скопировать выделенный файл в другую папку. Если имя занято, панель оставит прежний файл.')
+        self.button(actions, 'Удалить локально', self.delete_file, 'Danger.TButton', 'delete',
+                    hint='Удалить выбранный файл с компьютера. Чтобы отозвать VPN-доступ, откройте «Пользователи».')
+        self.button(actions, 'Проверить или восстановить', self.backup_selected, picture='restore',
+                    hint='Открыть действия для выбранного файла .cwbackup. Для восстановления нужен подходящий ключ.')
+        self.file_table = self.table((('kind', 'Тип', 150), ('name', 'Файл', 240), ('folder', 'Папка', 340)),
+                                     'Выберите файл мышью или стрелками. В последнем столбце указана его папка.')
         self.files = {}
         def add(kind, path):
             if regular(path) and path not in self.files.values():
@@ -648,19 +768,24 @@ class Admin:
         self.restore_dialog(self.choose(filedialog.askopenfilename, title='Архив COLDWIRE', filetypes=BACKUP_FILES))
 
     def restore_dialog(self, archive):
-        window = tk.Toplevel(self.root, bg=BG)
+        window = tk.Toplevel(self.root, bg=self.palette.canvas)
         window.title('Резервная копия COLDWIRE')
         window.transient(self.root)
         window.grab_set()
+        window.after_idle(lambda: native_title_bar(window, self.dark))
         ttk.Label(window, text=archive.name, padding=12).pack(anchor='w')
         actions = ttk.Frame(window, padding=12)
         actions.pack(fill='x')
-        for label, action in (('Проверить', 'check'), ('Восстановить оператора', 'operator'),
-                              ('Извлечь файлы A и B', 'export-nodes'), ('Сохранить переносимый ключ', 'portable-key')):
+        for label, action, hint in (
+            ('Проверить', 'check', 'Открыть архив ключом восстановления и проверить его целостность.'),
+            ('Восстановить оператора', 'operator', 'Распаковать ключи и настройки оператора в новую папку.'),
+            ('Извлечь файлы A и B', 'export-nodes', 'Сохранить архивы узлов для восстановления серверов из rescue-режима.'),
+            ('Сохранить переносимый ключ', 'portable-key', 'Сохранить копию ключа с паролем для восстановления на другом компьютере.'),
+        ):
             def choose(action=action):
                 window.destroy()
                 self.restore(archive, action)
-            self.button(actions, label, choose)
+            self.button(actions, label, choose, hint=hint)
         window.bind('<Escape>', lambda _: window.destroy())
 
     def restore(self, archive, action):
@@ -690,16 +815,23 @@ class Admin:
                   wraplength=625, style='Muted.TLabel').pack(anchor='w', pady=(0, 12))
         self.offline = tk.BooleanVar(value=False)
         self.protect_nodes = tk.BooleanVar(value=bool(self.manifest))
-        ttk.Checkbutton(self.content, text='Использовать встроенный снимок', variable=self.offline).pack(anchor='w')
+        offline = ttk.Checkbutton(self.content, text='Использовать встроенный снимок', variable=self.offline)
+        self.tips.attach(offline, 'Взять адреса из снимка в комплекте приложения. При выключенном флажке панель запрашивает актуальные данные.')
+        offline.pack(anchor='w')
         if self.manifest:
-            ttk.Checkbutton(self.content, text='Оставить адреса A и B в VPN', variable=self.protect_nodes).pack(anchor='w')
+            protect = ttk.Checkbutton(self.content, text='Оставить адреса A и B в VPN', variable=self.protect_nodes)
+            self.tips.attach(protect, 'Защитить IP узлов из папки оператора от попадания в списки прямого доступа.')
+            protect.pack(anchor='w')
         self.compare = None
         self.compare_text = tk.StringVar(value='Сравнение с прежними списками отключено')
         actions = self.row()
-        self.button(actions, 'Выбрать прежние списки', self.compare_folder)
-        self.button(actions, 'Сбросить сравнение', self.clear_compare)
+        self.button(actions, 'Выбрать прежние списки', self.compare_folder,
+                    hint='Указать папку с предыдущими ru-direct и ru-services. Разницу по IPv4-префиксам покажет журнал.')
+        self.button(actions, 'Сбросить сравнение', self.clear_compare,
+                    hint='Снять выбор предыдущей папки. Следующая генерация пройдёт без сравнения списков.')
         ttk.Label(self.content, textvariable=self.compare_text, style='Muted.TLabel').pack(anchor='w')
-        self.button(self.row(), 'Сформировать оба списка', self.routes, 'Primary.TButton')
+        self.button(self.row(), 'Сформировать оба списка', self.routes, 'Primary.TButton',
+                    hint='Создать ru-direct и ru-services в новой подпапке. Готовые JSON можно импортировать в VPN-клиент.')
 
     def compare_folder(self):
         self.compare = self.choose(filedialog.askdirectory, title='Папка с двумя предыдущими JSON')
@@ -733,9 +865,11 @@ class Admin:
     def log_page(self):
         frame = ttk.Frame(self.content)
         frame.pack(fill='both', expand=True)
-        self.journal = tk.Text(frame, background=SURFACE, foreground=TEXT, borderwidth=0,
-                               wrap='word', highlightcolor=BLUE, padx=10, pady=10)
+        self.journal = tk.Text(frame, borderwidth=0, wrap='word', padx=10, pady=10)
+        self.repaint(self.journal)
         scrollbar = ttk.Scrollbar(frame, command=self.journal.yview)
+        self.tips.attach(self.journal, 'Выделите нужные строки, чтобы скопировать их в буфер обмена.')
+        self.tips.attach(scrollbar, 'Прокрутите журнал к сообщениям предыдущих операций.')
         scrollbar.pack(side='right', fill='y')
         self.journal.configure(yscrollcommand=scrollbar.set)
         self.journal.pack(side='left', fill='both', expand=True)
@@ -747,8 +881,10 @@ class Admin:
         ttk.Label(self.content, text='Папка оператора', style='Muted.TLabel').pack(anchor='w')
         ttk.Label(self.content, text=str(self.folder) if self.folder else 'Не выбрана', wraplength=600).pack(anchor='w')
         actions = self.row()
-        self.button(actions, 'Открыть другую папку', self.open_operator)
-        self.button(actions, 'Новая установка', self.install)
+        self.button(actions, 'Открыть другую папку', self.open_operator,
+                    hint='Переключить панель на другую папку оператора с файлом operator.json.')
+        self.button(actions, 'Новая установка', self.install,
+                    hint='Начать установку COLDWIRE для новой пары серверов и создать отдельную папку оператора.')
         ttk.Label(self.content, text='Настройки приложения', style='Muted.TLabel').pack(anchor='w', pady=(12, 0))
         ttk.Label(self.content, text=str(self.prefs_path), wraplength=600).pack(anchor='w')
 
@@ -788,13 +924,23 @@ def main():
             write_private(operator / 'devices.json', json.dumps({'phone': {'user': 'guest'}}))
             write_private(operator / 'phone.vpn', 'test fixture')
             app = Admin(root, home, operator)
-            for page, _ in PAGES:
-                app.show(page)
-                root.update()
-                if page == 'users' and app.users.get_children() != ('phone',):
-                    raise ValueError('The desktop panel could not open the fixture device')
-                if page == 'files' and operator / 'phone.vpn' not in app.files.values():
-                    raise ValueError('The desktop panel could not see the fixture profile')
+            style = ttk.Style(root)
+            for dark, palette in ((True, DARK), (False, LIGHT)):
+                app.apply_theme(dark)
+                if style.lookup('TCheckbutton', 'background', ('active',)) != palette.hover:
+                    raise ValueError('Checkbox hover does not match the panel theme')
+                for page, _ in PAGES:
+                    app.show(page)
+                    root.update()
+                    if page == 'users' and app.users.get_children() != ('phone',):
+                        raise ValueError('The desktop panel could not open the fixture device')
+                    if page == 'files' and operator / 'phone.vpn' not in app.files.values():
+                        raise ValueError('The desktop panel could not see the fixture profile')
+            app.show('routes')
+            app.offline.set(True)
+            app.apply_theme(True)
+            if not app.offline.get():
+                raise ValueError('Switching themes reset the route options')
             rendered = round(time.monotonic() - started, 3)
             backup = home / 'copy'
             backup.mkdir()
@@ -808,7 +954,7 @@ def main():
             lists = sorted(path.name for path in output.glob('*.json'))
             if lists != sorted(name + '.amnezia.json' for name in update_lists.LIST_NAMES):
                 raise ValueError('The desktop package did not generate both lists')
-            args.smoke_file.write_text(json.dumps({'pages': len(PAGES), 'tk': tk.TkVersion,
+            args.smoke_file.write_text(json.dumps({'pages': len(PAGES), 'themes': ['dark', 'light'], 'tk': tk.TkVersion,
                                                   'seconds': rendered, 'lists': lists}))
             root.destroy()
         return 0

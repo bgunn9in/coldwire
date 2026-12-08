@@ -14,7 +14,7 @@ Use COLDWIRE Admin to set up a relay or manage an existing installation. The app
 
 Running from source requires Python 3.10 or later, Tk and the dependencies in `requirements-deploy.txt`. Run `python desktop_admin.py` from the repository. On Ubuntu and Debian, Tk is in the `python3-tk` package. OpenSSH is required for generating the operator key and opening an interactive SSH session. A source install also needs Go on the operator computer unless a built SPA executable is already in `dist`.
 
-The desktop interface is in Russian. The names below match the buttons and sections in the app.
+The desktop interface is in Russian. The panel follows the system's light or dark appearance. Hover over a control or reach it with Tab to read its hint.
 
 ## Install a relay or open an existing one
 

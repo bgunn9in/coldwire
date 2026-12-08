@@ -32,11 +32,15 @@ PIXELS = {
 }
 
 
-def icon(master, name, scale=1):
+def tint(image, name, scale, ink):
+    for y, row in enumerate(PIXELS[name]):
+        for x, char in enumerate(row):
+            if char in ink:
+                image.put(ink[char], to=(x * scale, y * scale, (x + 1) * scale, (y + 1) * scale))
+
+
+def icon(master, name, scale=1, *, ink=INK):
     pixels = PIXELS[name]
     image = PhotoImage(master=master, width=len(pixels[0]) * scale, height=len(pixels) * scale)
-    for y, row in enumerate(pixels):
-        for x, char in enumerate(row):
-            if char in INK:
-                image.put(INK[char], to=(x * scale, y * scale, (x + 1) * scale, (y + 1) * scale))
+    tint(image, name, scale, ink)
     return image
