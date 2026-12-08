@@ -49,5 +49,6 @@ def issue_and_export(create, stored, destination):
     try:
         copy_private(stored, destination)
     except (OSError, ValueError) as error:
-        return f'Устройство зарегистрировано. Профиль остался в {stored}. Скопируйте его из «Файлы и копии». Причина: {error}'
-    return f'Профиль сохранён: {destination}'
+        return None, (f'Устройство зарегистрировано. Профиль остался в {stored}. '
+                      f'Скопируйте его из «Файлы и копии». Причина: {error}')
+    return destination, f'Профиль сохранён: {destination}'

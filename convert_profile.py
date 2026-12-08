@@ -47,11 +47,15 @@ def encode(config):
 
 def awg_section(profile):
     containers = profile.get("containers", [])
-    if len(containers) != 1 or containers[0].get("container") != "amnezia-awg2":
+    if (not isinstance(containers, list) or len(containers) != 1
+            or not isinstance(containers[0], dict) or containers[0].get("container") != "amnezia-awg2"):
         raise ValueError("Only a single amnezia-awg2 container is supported")
     if profile.get("defaultContainer") != "amnezia-awg2":
         raise ValueError("Unexpected default protocol")
-    return containers[0]["awg"]
+    awg = containers[0].get("awg")
+    if not isinstance(awg, dict):
+        raise ValueError("Missing or invalid AmneziaWG configuration")
+    return awg
 
 
 def client_config(awg):

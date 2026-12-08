@@ -512,7 +512,7 @@ class Admin:
         args = self.operator_args(action='add', **values)
         stored = args.folder / (args.name + '.vpn')
         self.run('Создание устройства', lambda: issue_and_export(lambda: panel.manage(args), stored, destination),
-                 lambda result: self.profile_ready(result, destination))
+                 self.profile_ready)
 
     def import_device(self):
         values = self.device_fields()
@@ -528,12 +528,13 @@ class Admin:
             if os.path.lexists(stored):
                 raise ValueError('Локальный профиль уже существует. Выберите его в «Файлы и копии».')
             return issue_and_export(lambda: panel.import_profile(args), stored, destination)
-        self.run('Импорт профиля', enroll, lambda result: self.profile_ready(result, destination))
+        self.run('Импорт профиля', enroll, self.profile_ready)
 
-    def profile_ready(self, result, destination):
-        if regular(destination):
+    def profile_ready(self, result):
+        destination, message = result
+        if destination is not None and regular(destination):
             self.remember('export_files', destination)
-        self.message(result)
+        self.message(message)
 
     def revoke(self, all_devices):
         selected = self.users.selection()
