@@ -49,3 +49,5 @@ python scripts/package_desktop.py generated/desktop
 ```
 
 Для совместимости с glibc Ubuntu 22.04 собирайте Linux-пакет на этой версии. На машине без графического сеанса запустите команду сборки через `xvfb-run -a`. Рядом с пакетом появятся SHA-256 и результат проверки запуска.
+
+На Intel Mac нужны OpenSSL из Homebrew и Rust. Перед установкой зависимостей задайте `OPENSSL_STATIC=1` и `OPENSSL_DIR="$(brew --prefix openssl@3)"`, а к команде pip добавьте `--no-binary cryptography`. Модуль шифрования получит свою копию OpenSSL и сможет работать независимо от библиотеки, входящей в сборку Python.

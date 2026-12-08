@@ -43,7 +43,7 @@ In **Маршруты**, choose the output folder and generate both `ru-direct` 
 
 ## Build a package
 
-On the target OS, install the build dependencies and Go, then run:
+Install Go and run the following commands on the target OS.
 
 ```sh
 python -m pip install -r requirements-desktop-build.txt
@@ -51,3 +51,5 @@ python scripts/package_desktop.py generated/desktop
 ```
 
 Build the Linux package on Ubuntu 22.04 to keep the runtime compatible with its glibc. A headless Linux machine needs `xvfb-run -a` for the launch test. The script writes the package, its SHA-256 and a launch report next to each other.
+
+On Intel macOS, set `OPENSSL_STATIC=1` and `OPENSSL_DIR="$(brew --prefix openssl@3)"` and pass `--no-binary cryptography` to the pip command. This requires Homebrew OpenSSL and Rust. The static build keeps the app's cryptography extension independent of the OpenSSL library bundled with Python.
