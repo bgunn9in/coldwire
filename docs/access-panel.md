@@ -43,6 +43,8 @@ The Linux panel checks the last selected operator folder, the extracted folder a
 
 Choose **Install COLDWIRE**. Enter A’s IPv4, SSH username and password, then repeat for B. Append `:port` if SSH uses a port other than 22. Compare the SSH fingerprints with the ones in your providers’ consoles. The installer sends the passwords after confirmation. The launchers install their Python dependencies into `.venv`. When setup completes, the management menu opens.
 
+The console prints each of the six setup stages as it starts. During long operations after the SSH check, it also prints how long the current stage has been running. If setup stops, the last stage appears with the error.
+
 The installer checks both nodes, starts AmneziaWG on B and verifies the relay through A. It then stages the firewall rules and checks a fresh SSH connection through SPA plus an AmneziaWG handshake before confirming the final rules. Each lockdown stage has a three-minute rollback timer. A reboot also discards an unconfirmed stage.
 
 After the installer confirms the rules, systemd loads the saved WAN policy before starting SSH or the VPN. On A, management SSH, the SPA service and the relay also wait for the SPA admission policy.
@@ -75,6 +77,7 @@ Run the same launcher again to open the panel.
 | `15 Copy or delete files` | Copies or deletes local profiles, backups, settings, recovery keys and routing lists. |
 | `17 New installation` | Creates a separate relay and operator folder. |
 | `18 Replace A or B` | Replaces one server in a native installation and opens a new operator folder. |
+| `19 Check ports on A and B` | Checks TCP from this computer and shows listening sockets and UDP forwarding. |
 
 In **12**, choose a data source and optionally give the panel a folder of earlier lists for comparison. Option **3** lets you choose where to save the lists and keep A and B out of direct routes. Import the list you want in AmneziaVPN. [Split-tunneling guide](lists.md)
 
@@ -85,6 +88,12 @@ Give each device a unique name. Use the same user name for several devices when 
 Use menu item **14** or run `python coldwire_access.py --folder "PATH" status --output relay-status.json` for the same report as **Save report** in the desktop panel. It records the time of the check and the roles, SSH status and firewall status of the nodes.
 
 In the diagnostics preview, run `python coldwire_access.py --folder "PATH" status --report relay-health.json` with the Python environment used by the panel. Pick an unused filename. The panel opens three TCP connections from A to B’s SSH port and records their setup times in microseconds. The report also includes service states. Addresses, device names and keys are omitted. [Download the diagnostics preview](https://github.com/bgunn9in/coldwire/releases/tag/preview-panel-diagnostics-20261128)
+
+### Check ports on A and B
+
+Select **19 Check ports on A and B**. The panel checks the saved SSH ports. Enter up to 16 extra TCP ports separated by spaces or commas, or press Enter to check only SSH. To run the same check from a script, use `python coldwire_access.py --folder "PATH" ports --tcp-ports "8080,8443"` with the panel’s Python environment.
+
+The TCP results show what this computer could reach before requesting a new SPA lease. An existing lease may affect the result. The panel lists listening TCP and UDP sockets over SSH, reaching B through A. On A it also reads the active UDP forwarding rules. UDP entries describe the current configuration.
 
 ### Replace A or B
 
@@ -172,6 +181,8 @@ Restore and boot B first, then A. Check SSH through SPA and test an existing pro
 ## Tested configurations
 
 Clean amd64 tests ran on all five supported server releases with one vCPU and 1 GiB of RAM per guest. They covered the installer, blocked bootstrap SSH, device issue and revocation, timer and reboot rollback, and a normal restart of A. The launcher also ran on Windows 11 and all five Linux releases. On a Debian 13 relay, converted client and administrator exports passed tunnel traffic and the original files kept their checksums.
+
+On three Ubuntu 22.04 VMs with one vCPU and 1 GiB each, the console showed all six stages during a clean install. It identified the SSH stage when an operator rejected a fingerprint. Menu item 19 and the `ports` command showed TCP reachability, listening sockets and the active UDP relay rule. When SSH to B failed, the report kept A’s socket list and the TCP results for both nodes.
 
 Both exclusion lists were generated from menu 12 and the standalone launcher on Ubuntu 22.04, 24.04 and 26.04 and on Debian 12 and 13. [Linux test results](lists.md#linux-test-results)
 

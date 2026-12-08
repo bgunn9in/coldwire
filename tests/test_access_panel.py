@@ -1,7 +1,8 @@
 from argparse import Namespace
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 import importlib.util
+from io import StringIO
 import json
 from pathlib import Path
 import tempfile
@@ -89,7 +90,7 @@ class AccessPanelTests(unittest.TestCase):
         self.assertEqual(result['entry']['forwards'], [(32498, '192.0.2.20', 32497)])
         self.assertIsNone(result['exit']['sockets'])
         self.assertEqual(result['exit']['tcp'][8080], 'timeout')
-        self.assertIn('через A', result['exit']['error'])
+        self.assertEqual(result['exit']['error'], 'exit_ssh')
         entry.close.assert_called_once_with()
 
     def test_diagnostic_ports_accept_only_selected_port_numbers(self):
@@ -210,6 +211,38 @@ class AccessPanelTests(unittest.TestCase):
             panel.panel(Namespace(folder=self.folder, allow_private_endpoint=True))
         wizard.assert_called_once()
         self.assertEqual(manage.call_args.args[0].action, 'list')
+
+    def test_console_install_reports_the_failed_stage(self):
+        def install(args):
+            args.progress('ssh')
+            args.progress('prepare')
+            raise panel.DeployError('fixture failure')
+
+        with (patch.object(panel, 'install', side_effect=install), redirect_stdout(StringIO()) as output,
+              self.assertRaisesRegex(panel.DeployError, 'fixture failure')):
+            panel.console_install(Namespace(folder=self.folder))
+        self.assertEqual(output.getvalue().splitlines(), [
+            '[1/6] Check SSH', '[2/6] Prepare the nodes', 'Installation stopped at [2/6] Prepare the nodes.',
+        ])
+
+    def test_ports_menu_prints_partial_results_and_passes_the_selected_ports(self):
+        results = {
+            'entry': {'host': '192.0.2.10', 'tcp': {22222: 'timeout', 8080: 'reachable'},
+                      'sockets': [('tcp', 8080, '127.0.0.1')], 'error': None,
+                      'forwards': [(32498, '192.0.2.20', 32497)]},
+            'exit': {'host': '192.0.2.20', 'tcp': {22222: 'timeout', 8080: 'refused'},
+                     'sockets': None, 'error': 'exit_ssh'},
+        }
+        with (patch('builtins.input', side_effect=['19', '8080', '0']),
+              patch.object(panel, 'inspect_ports', return_value=results) as check,
+              redirect_stdout(StringIO()) as output):
+            panel.panel(Namespace(folder=self.folder))
+        self.assertEqual(check.call_args.args[0].tcp_ports, '8080')
+        self.assertEqual(check.call_args.args[0].folder, self.folder)
+        for line in ('19 Check ports on A and B', 'TCP 8080: reachable', 'TCP 8080: refused',
+                     'TCP 8080 at 127.0.0.1', 'UDP forwarding: 32498 -> 192.0.2.20:32497',
+                     'Could not reach B over SSH through A.'):
+            self.assertIn(line, output.getvalue())
 
     def test_recovery_menu_available_before_installing(self):
         (self.folder / 'operator.json').unlink()

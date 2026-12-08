@@ -62,6 +62,12 @@ TCP_STATES = {
     'timeout': 'Нет ответа',
     'network_error': 'Ошибка сети',
 }
+PORT_ERRORS = {
+    'inventory': 'Не удалось прочитать список сокетов по SSH.',
+    'entry_ssh': 'Не удалось подключиться к A через SPA и SSH.',
+    'entry_required': 'Для просмотра сокетов B нужен доступ по SSH через A.',
+    'exit_ssh': 'Не удалось подключиться к B по SSH через A.',
+}
 
 
 class Canceled(Exception):
@@ -687,8 +693,8 @@ class Admin:
             tab = ttk.Frame(tabs, padding=10)
             tabs.add(tab, text=name)
             ttk.Label(tab, text=f'{name} · {result["host"]}').pack(anchor='w')
-            message = result['error'] or ('Сокеты прочитаны по SSH через A.' if role == 'exit' else
-                                          'Сокеты прочитаны по SSH.')
+            message = PORT_ERRORS.get(result['error']) or ('Сокеты прочитаны по SSH через A.' if role == 'exit' else
+                                                           'Сокеты прочитаны по SSH.')
             if role == 'entry' and result['forwards'] is None:
                 message += ' Активный UDP-проброс не удалось прочитать.'
             ttk.Label(tab, text=message, wraplength=675, style='Muted.TLabel').pack(anchor='w', pady=4)

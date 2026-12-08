@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from threading import Event, Lock, Thread
 import time
 import zlib
 
@@ -54,6 +55,20 @@ SPA_PORT = 62201
 NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}')
 PANEL_ERRORS = (OSError, ValueError, DeployError, KeyError, paramiko.SSHException, zlib.error)
 RECOVERY_ERRORS = (OSError, ValueError, KeyError, EOFError, tarfile.TarError)
+INSTALL_STAGES = {
+    'ssh': 'Check SSH',
+    'prepare': 'Prepare the nodes',
+    'exit': 'Install AmneziaWG on B',
+    'relay': 'Install the relay on A',
+    'access': 'Configure the firewall and SPA',
+    'verify': 'Verify SSH and VPN',
+}
+PORT_ERRORS = {
+    'inventory': 'Could not read the socket list over SSH.',
+    'entry_ssh': 'Could not reach A through SPA and SSH.',
+    'entry_required': 'Reading sockets on B requires SSH through A.',
+    'exit_ssh': 'Could not reach B over SSH through A.',
+}
 
 
 def read_server(role, args):
@@ -352,6 +367,41 @@ def install(args):
     print('Installation complete. Client profile and operator keys:', folder)
 
 
+def console_install(args):
+    stop, lock = Event(), Lock()
+    current = None
+
+    def report(phase):
+        nonlocal current
+        step = tuple(INSTALL_STAGES).index(phase) + 1
+        title = f'[{step}/{len(INSTALL_STAGES)}] {INSTALL_STAGES[phase]}'
+        with lock:
+            current = phase, title, time.monotonic()
+            print(title, flush=True)
+
+    def heartbeat():
+        while not stop.wait(5):
+            with lock:
+                # SSH can be waiting for credentials or fingerprint confirmation.
+                if current and current[0] != 'ssh':
+                    _, title, started = current
+                    elapsed = int(time.monotonic() - started)
+                    if elapsed >= 5:
+                        print(f'{title} ({elapsed}s elapsed)', flush=True)
+
+    monitor = Thread(target=heartbeat, daemon=True)
+    monitor.start()
+    completed = False
+    try:
+        install(argparse.Namespace(**(vars(args) | {'progress': report})))
+        completed = True
+    finally:
+        stop.set()
+        monitor.join()
+        if not completed and current:
+            print(f'Installation stopped at {current[1]}.', flush=True)
+
+
 def load_devices(path):
     return {name: {'user': name, 'spa': value} if isinstance(value, str) else value
             for name, value in json.loads(path.read_text()).items()}
@@ -640,7 +690,7 @@ def read_node_ports(remote, result):
     try:
         result['sockets'] = socket_inventory(remote.run('ss -H -ltnu', privileged=False, timeout=10))
     except PANEL_ERRORS:
-        result['error'] = 'Не удалось прочитать список сокетов по SSH.'
+        result['error'] = 'inventory'
 
 
 @workspace_operation
@@ -667,15 +717,15 @@ def inspect_ports(args):
             remote_a = Remote(a, known, False, check_sudo=False)
             cleanup.callback(remote_a.close)
         except PANEL_ERRORS:
-            entry['error'] = 'Не удалось подключиться к A через SPA и SSH.'
-            exit_node['error'] = 'Для просмотра сокетов B нужен доступ по SSH через A.'
+            entry['error'] = 'entry_ssh'
+            exit_node['error'] = 'entry_required'
             return results
         read_node_ports(remote_a, entry)
         try:
             remote_b = connect_exit(remote_a, b, known, False)
             cleanup.callback(remote_b.close)
         except PANEL_ERRORS:
-            exit_node['error'] = 'Не удалось подключиться к B по SSH через A.'
+            exit_node['error'] = 'exit_ssh'
         else:
             read_node_ports(remote_b, exit_node)
 
@@ -690,6 +740,43 @@ def inspect_ports(args):
         except (TypeError, *PANEL_ERRORS):
             pass
     return results
+
+
+def check_ports(args):
+    def relay_password():
+        try:
+            return getpass('Entry A sudo password (Enter to skip UDP forwarding): ')
+        except EOFError:
+            return ''
+
+    print('Checking ports on A and B...', flush=True)
+    results = inspect_ports(argparse.Namespace(folder=args.folder, tcp_ports=args.tcp_ports,
+                                              relay_password=relay_password))
+    print('TCP reachability from this computer was checked before requesting a new SPA lease. '
+          'An existing lease may affect the result.')
+    for role, name in (('entry', 'Entry A'), ('exit', 'Exit B')):
+        result = results[role]
+        print(f'\n{name} ({result["host"]})')
+        for port, state in result['tcp'].items():
+            print(f'  TCP {port}: {state.replace("_", " ")}')
+        if result['error']:
+            print('  ' + PORT_ERRORS[result['error']])
+        else:
+            origin = 'SSH via A' if role == 'exit' else 'SSH'
+            print(f'  Listening sockets ({origin}):')
+            for protocol, port, address in result['sockets']:
+                print(f'    {protocol.upper()} {port} at {address}')
+            if not result['sockets']:
+                print('    None')
+        if role == 'entry':
+            forwards = result['forwards']
+            if forwards is None:
+                print('  Could not read active UDP forwarding.')
+            elif not forwards:
+                print('  No active UDP forwarding.')
+            else:
+                for port, address, destination in forwards:
+                    print(f'  UDP forwarding: {port} -> {address}:{destination}')
 
 
 def write_status(path, rows):
@@ -954,6 +1041,7 @@ def panel(args):
                 print('11 Create backup\n14 Save status report\n17 New installation')
                 if can_replace:
                     print('18 Replace A or B')
+                print('19 Check ports on A and B')
             else:
                 print('1 Install COLDWIRE')
             print('10 Restore from backup\n12 Update split-tunneling lists\n'
@@ -978,12 +1066,15 @@ def panel(args):
                     setup = argparse.Namespace(**vars(args))
                     setup.folder, setup.strict_host_keys = destination, True
                     setup.entry = setup.exit = setup.entry_user = setup.exit_user = None
-                    install(setup)
+                    console_install(setup)
                     select_operator(args, destination)
             elif choice in ('1', '14') and installed:
                 output = local_path('New JSON report file: ') if choice == '14' else None
                 if choice == '1' or output:
                     status(argparse.Namespace(folder=args.folder, output=output))
+            elif choice == '19' and installed:
+                ports = input('Additional TCP ports (up to 16, space or comma separated; Enter for SSH only): ')
+                check_ports(argparse.Namespace(folder=args.folder, tcp_ports=ports))
             elif choice in ('2', '3', '4', '7') and installed:
                 args.action, args.name = {'2': 'list', '3': 'add', '4': 'revoke', '7': 'revoke-user'}[choice], None
                 args.user = None
@@ -1075,6 +1166,8 @@ def main():
     login.add_argument('node', choices=('entry', 'exit'))
     login.add_argument('remote_command', nargs=argparse.REMAINDER)
     commands.add_parser('status').add_argument('--output', type=Path)
+    ports = commands.add_parser('ports', help='Check TCP reachability and list listening sockets on A and B')
+    ports.add_argument('--tcp-ports', default='', help='Up to 16 extra TCP ports separated by spaces or commas')
     replace = commands.add_parser('replace-node', help='Move A or B to a clean native server')
     replace.add_argument('node', choices=('entry', 'exit'))
     replace.add_argument('--to', required=True, type=Path, help='New operator folder')
@@ -1099,7 +1192,7 @@ def main():
     args = parser.parse_args()
     args.settings = settings
     try:
-        return {None: panel, 'install': install, 'manage': manage, 'ssh': ssh, 'status': status,
+        return {None: panel, 'install': console_install, 'manage': manage, 'ssh': ssh, 'status': status, 'ports': check_ports,
                 'import-profile': import_profile, 'migrate-exit': migrate_exit, 'replace-node': replacement,
                 'restore': restore_action, 'backup': backup_action, 'update-lists': update_lists.generate}[args.command](args)
     except (*PANEL_ERRORS, *RECOVERY_ERRORS, subprocess.CalledProcessError) as error:
