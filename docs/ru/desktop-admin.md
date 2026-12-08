@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | Windows x64 | `COLDWIRE-Admin-Windows-x86_64.zip` | Распакуйте весь архив и откройте `COLDWIRE-Admin.exe`. |
 | Ubuntu или Debian x64 | `COLDWIRE-Admin-Linux-amd64.deb` | Выполните `sudo apt install ./COLDWIRE-Admin-Linux-amd64.deb` и откройте **COLDWIRE Admin** из меню приложений. |
-| macOS | ZIP с `COLDWIRE-Admin.app` | Распакуйте архив для своего процессора. Тестовые сборки подписаны ad hoc. На управляемом Mac может потребоваться нотарифицированная сборка. |
+| macOS на Apple Silicon | `COLDWIRE-Admin-macOS-arm64.zip` | Распакуйте `COLDWIRE-Admin.app`. Тестовые сборки подписаны ad hoc. На управляемом Mac может потребоваться нотарифицированная сборка. |
 
 Для запуска из исходников нужны Python 3.10 или новее, Tk и зависимости из `requirements-deploy.txt`. Выполните `python desktop_admin.py` в папке репозитория. В Ubuntu и Debian Tk устанавливается пакетом `python3-tk`. OpenSSH нужен для создания ключа оператора и входа на сервер из панели. При установке из исходников понадобится Go на компьютере оператора, если в `dist` ещё нет собранного сервера SPA.
 
@@ -50,4 +50,4 @@ python scripts/package_desktop.py generated/desktop
 
 Для совместимости с glibc Ubuntu 22.04 собирайте Linux-пакет на этой версии. На машине без графического сеанса запустите команду сборки через `xvfb-run -a`. Рядом с пакетом появятся SHA-256 и результат проверки запуска.
 
-На Intel Mac нужны OpenSSL из Homebrew и Rust. Перед установкой зависимостей задайте `OPENSSL_STATIC=1` и `OPENSSL_DIR="$(brew --prefix openssl@3)"`, а к команде pip добавьте `--no-binary cryptography`. Модуль шифрования получит свою копию OpenSSL и сможет работать независимо от библиотеки, входящей в сборку Python.
+Для сборки пакета macOS используйте ARM64 Python на Apple Silicon.

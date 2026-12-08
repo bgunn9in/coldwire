@@ -10,7 +10,7 @@ Use the desktop panel to install or manage a COLDWIRE relay. It uses the same op
 | --- | --- | --- |
 | Windows x64 | `COLDWIRE-Admin-Windows-x86_64.zip` | Extract the whole ZIP and open `COLDWIRE-Admin.exe`. |
 | Ubuntu or Debian x64 | `COLDWIRE-Admin-Linux-amd64.deb` | Run `sudo apt install ./COLDWIRE-Admin-Linux-amd64.deb` and open **COLDWIRE Admin** from the app menu. |
-| macOS | ZIP containing `COLDWIRE-Admin.app` | Choose the archive for your CPU and extract the app. Preview builds use ad hoc signing. Managed Macs may require a notarized build. |
+| macOS on Apple Silicon | `COLDWIRE-Admin-macOS-arm64.zip` | Extract `COLDWIRE-Admin.app`. Preview builds use ad hoc signing. Managed Macs may require a notarized build. |
 
 Running from source requires Python 3.10 or later, Tk and the dependencies in `requirements-deploy.txt`. Run `python desktop_admin.py` from the repository. On Ubuntu and Debian, Tk is in the `python3-tk` package. OpenSSH is required for generating the operator key and opening an interactive SSH session. A source install also needs Go on the operator computer unless a built SPA executable is already in `dist`.
 
@@ -52,4 +52,4 @@ python scripts/package_desktop.py generated/desktop
 
 Build the Linux package on Ubuntu 22.04 to keep the runtime compatible with its glibc. A headless Linux machine needs `xvfb-run -a` for the launch test. The script writes the package, its SHA-256 and a launch report next to each other.
 
-On Intel macOS, set `OPENSSL_STATIC=1` and `OPENSSL_DIR="$(brew --prefix openssl@3)"` and pass `--no-binary cryptography` to the pip command. This requires Homebrew OpenSSL and Rust. The static build keeps the app's cryptography extension independent of the OpenSSL library bundled with Python.
+Build the macOS package with ARM64 Python on Apple Silicon.

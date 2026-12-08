@@ -85,8 +85,10 @@ def linux_package(work, output, asset, version):
 
 
 def package(output, version, supplied_spa=None):
-    output.mkdir(parents=True, exist_ok=True)
     arch = platform.machine().lower().replace('amd64', 'x86_64')
+    if sys.platform == 'darwin' and arch != 'arm64':
+        raise ValueError('Build the macOS package with ARM64 Python on Apple Silicon')
+    output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='coldwire-admin-build-') as tmp:
         work = Path(tmp)
         spa = work / Path(SPA).name
