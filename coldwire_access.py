@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from getpass import getpass
 import ipaddress
 import json
@@ -24,6 +25,7 @@ import paramiko
 from convert_profile import awg_section, client_config, convert, decode, encode
 from deploy import ROOT, DeployError, Remote, Server, deploy, probe_relay, validate_address
 from exit_config import replace_private, valid_key, write_private
+from operator_lock import workspace_operation
 import create_backup
 import exit_migration
 import legacy_profiles
@@ -56,12 +58,15 @@ def read_server(role, args):
     address = validate_address(address, args.allow_private_endpoint)
     port = int(port or '22')
     user = getattr(args, role + '_user') or input(f'{role} SSH login [root]: ').strip() or 'root'
-    password = os.environ.get('AWG_' + role.upper() + '_PASSWORD')
+    password = getattr(args, role + '_password', None)
+    if password is None:
+        password = os.environ.get('AWG_' + role.upper() + '_PASSWORD')
     if password is None:
         password = getpass(f'{role} SSH password: ')
     if not 1 <= port <= 65535 or not NAME.fullmatch(user) or not password or any(c in password for c in '\r\n\0'):
         raise ValueError('Invalid address, port, SSH login or password')
-    return Server(role, address, address, port, user, password, password)
+    return Server(role, address, address, port, user, password, password,
+                  getattr(args, role + '_fingerprint', ''))
 
 
 def put(remote, filename, body, mode=0o600):
@@ -218,7 +223,7 @@ def setup_spa(entry, bind, gate, config, binary):
 
 
 @contextmanager
-def authorized(manifest, folder, bootstrap=None):
+def authorized(manifest, folder, bootstrap=None, *, prompt=None):
     endpoints = [Server(item['role'], item['host'], item['host'], item['port'], item['user'],
                         bootstrap[index].password if bootstrap else '', bootstrap[index].sudo_password if bootstrap else '',
                         item['fingerprint'], folder / 'ssh') for index, item in enumerate(manifest['ssh'])]
@@ -228,8 +233,13 @@ def authorized(manifest, folder, bootstrap=None):
         if not bootstrap:
             for remote in (a, b):
                 if remote.needs_sudo_password:
-                    remote.server.sudo_password = getpass(remote.server.role + ' sudo password: ')
+                    remote.server.sudo_password = (prompt or getpass)(remote.server.role + ' sudo password: ')
         yield a, b
+
+
+def authorizer(args):
+    prompt = getattr(args, 'prompt', None)
+    return partial(authorized, prompt=prompt) if prompt else authorized
 
 
 def finish_install(manifest, folder, bootstrap=None):
@@ -252,11 +262,12 @@ def finish_install(manifest, folder, bootstrap=None):
             protect_startup(node)
 
 
+@workspace_operation
 def install(args):
     folder = args.folder.resolve()
     if (folder / 'operator.json').is_file():
         manifest = json.loads((folder / 'operator.json').read_text())
-        with authorized(manifest, folder) as (a, b):
+        with authorizer(args)(manifest, folder) as (a, b):
             for node in (a, b):
                 node.run(f'test ! -e {CONFIG}/pending.nft; cmp -s {CONFIG}/active.nft {CONFIG}/final.nft; {LIVE_TABLE}')
         print('Existing installation verified. Use the manage or ssh command.')
@@ -266,7 +277,13 @@ def install(args):
     if first.address == second.address:
         raise ValueError('Use two different servers')
     folder.mkdir(parents=True, mode=0o700)
-    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(folder / 'ssh')], check=True)
+    try:
+        restore_backup.restrict_directory(folder)
+    except BaseException:
+        folder.rmdir()
+        raise
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(folder / 'ssh')], check=True,
+                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     admin = secrets.token_hex(32)
     device = secrets.token_hex(32)
     write_private(folder / 'admin.key', admin + '\n')
@@ -331,6 +348,7 @@ def panel_backends(manifest):
     return legacy or native is not None, native, unit, keyfile
 
 
+@workspace_operation
 def manage(args):
     folder = args.folder.resolve()
     registry = folder / 'devices.json'
@@ -352,7 +370,7 @@ def manage(args):
     manifest = json.loads((folder / 'operator.json').read_text())
     first = manifest['ssh'][0]
     existing, native, unit, keyfile = panel_backends(manifest)
-    with authorized(manifest, folder) as (a, b):
+    with authorizer(args)(manifest, folder) as (a, b):
         config = json.loads(a.run(f'cat {keyfile}'))
         if action == 'add':
             output = folder / (name + '.vpn')
@@ -364,8 +382,12 @@ def manage(args):
                 profile, public = legacy_profiles.add(b, put, (folder / 'legacy-template.vpn').read_bytes(), native=native)
             else:
                 b.run(f'{NATIVE} add-client --name {name}')
-                profile = decode(b.run(f'cat /root/awg-relay-kit-clients/{name}/client.vpn'))
-                public = client_config(awg_section(profile))['client_pub_key']
+                try:
+                    profile = decode(b.run(f'cat /root/awg-relay-kit-clients/{name}/client.vpn'))
+                    public = client_config(awg_section(profile))['client_pub_key']
+                except BaseException:
+                    b.run(f'{NATIVE} remove-client --name {name}')
+                    raise
             written = False
             try:
                 profile['description'] = name
@@ -409,6 +431,7 @@ def manage(args):
     print(action, name)
 
 
+@workspace_operation
 def import_profile(args):
     folder = args.folder.resolve()
     manifest = json.loads((folder / 'operator.json').read_text())
@@ -438,7 +461,7 @@ def import_profile(args):
         raise ValueError('Unsupported AmneziaWG profile. An administrator export without client data needs its matching client .vpn.') from None
     existing, native, unit, keyfile = panel_backends(manifest)
     backend = legacy_profiles.awg_command(native) if existing else NATIVE_AWG
-    with authorized(manifest, folder) as (a, b):
+    with authorizer(args)(manifest, folder) as (a, b):
         if b.run(f'{backend} show awg0 public-key').decode().strip() != server_key:
             raise ValueError('The profile belongs to a different exit server')
         allowed = dict(line.split(maxsplit=1) for line in b.run(f'{backend} show awg0 allowed-ips').decode().splitlines())
@@ -488,7 +511,7 @@ def import_profile(args):
     print('COLDWIRE profile:', output)
 
 
-def ssh(args):
+def ssh(args, *, invoke=None):
     folder = args.folder.resolve()
     manifest = json.loads((folder / 'operator.json').read_text())
     a, b = manifest['ssh']
@@ -501,31 +524,42 @@ def ssh(args):
     executable = shutil.which('ssh')
     if executable is None:
         raise DeployError('OpenSSH client is required on the operator computer')
-    with tempfile.TemporaryDirectory(prefix='ssh-config-', dir=folder) as scratch:
+    with tempfile.TemporaryDirectory(prefix='coldwire-ssh-') as scratch:
         config = Path(scratch) / 'config'
         lines = ['Host *\n  IdentityFile ssh\n  UserKnownHostsFile known_hosts\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n']
         for item in (a, b):
             lines.append(f'Host {item["role"]}\n  HostName {item["host"]}\n  Port {item["port"]}\n  User {item["user"]}\n')
         write_private(config, '\n'.join(lines))
         admit(a['host'], manifest['spa_port'], (folder / 'admin.key').read_text().strip())
-        return subprocess.call([executable, '-F', config.relative_to(folder).as_posix(), *jump,
-                                node['role'], *args.remote_command], cwd=folder)
+        return (invoke or subprocess.call)([executable, '-F', str(config), *jump, node['role'], *args.remote_command], cwd=folder)
 
 
-def status(args):
+@workspace_operation
+def inspect_status(args):
     folder = args.folder.resolve()
     manifest = json.loads((folder / 'operator.json').read_text())
-    with authorized(manifest, folder) as nodes:
+    rows = []
+    with authorizer(args)(manifest, folder) as nodes:
         for node in nodes:
             running = node.run('systemctl is-active coldwire-lockdown-ssh.service').decode().strip()
             loaded, _ = node.run(LIVE_TABLE, check=False)
             code, _ = node.run(f'test ! -e {CONFIG}/pending.nft; cmp -s {CONFIG}/active.nft {CONFIG}/final.nft', check=False)
             firewall_state = 'missing' if loaded else ('confirmed' if code == 0 else 'staged')
-            print(f'{node.server.role.upper()} {node.server.host}:{node.server.port} | SSH {running} | '
-                  f'firewall {firewall_state}')
+            rows.append({'role': node.server.role, 'ssh': running, 'firewall': firewall_state})
+    return rows
+
+
+def status(args):
+    folder = args.folder.resolve()
+    rows = inspect_status(args)
+    manifest = json.loads((folder / 'operator.json').read_text())
+    for node, row in zip(manifest['ssh'], rows):
+        print(f'{row["role"].upper()} {node["host"]}:{node["port"]} | SSH {row["ssh"]} | '
+              f'firewall {row["firewall"]}')
     print('Operator files:', folder)
 
 
+@workspace_operation
 def migrate_exit(args):
     folder = args.folder.resolve()
     operator = folder / 'operator.json'
@@ -535,7 +569,8 @@ def migrate_exit(args):
         raise ValueError('This migration is for a Docker exit with pilot SPA on A')
     if args.action == 'stage' and (native is not None or not 60 <= args.timeout <= 3600):
         raise ValueError('Stage needs a Docker operator configuration and a timeout of 60–3600 seconds')
-    with authorized(manifest, folder) as (a, b):
+    report = getattr(args, 'report', print)
+    with authorizer(args)(manifest, folder) as (a, b):
         if args.action == 'stage':
             entry = ipaddress.IPv4Address(manifest['ssh'][0]['host'])
             a.run(f'systemctl is-active --quiet {PILOT_SPA}')
@@ -543,12 +578,12 @@ def migrate_exit(args):
             return
         current = exit_migration.state(b)
         if args.action == 'status':
-            print(f'B: {current}. Panel: {"native" if native else "docker"}.')
+            report(f'B: {current}. Panel: {"native" if native else "docker"}.')
         elif args.action == 'rollback':
             if current != 'pending':
                 raise ValueError('Only a pending migration can be rolled back')
             b.run(f'{exit_migration.DRIVER} rollback', timeout=150)
-            print('B restored the original Docker service. The panel still uses Docker.')
+            report('B restored the original Docker service. The panel still uses Docker.')
         else:
             if current == 'pending':
                 b.run(f'{exit_migration.DRIVER} confirm', timeout=50)
@@ -558,7 +593,7 @@ def migrate_exit(args):
             updated = manifest | {'legacy_exit': False, 'pilot_spa': True, 'native_exit': exit_migration.NATIVE_EXIT}
             if updated != manifest:
                 replace_private(operator, json.dumps(updated, indent=2) + '\n')
-            print('Native B confirmed. The panel uses native peers through pilot SPA on A.')
+            report('Native B confirmed. The panel uses native peers through pilot SPA on A.')
 
 
 def migration_menu(folder):
@@ -589,11 +624,17 @@ def restore_action(args):
         args.to = args.folder
     if args.action != 'check' and args.to is None:
         raise ValueError('Use --to to choose a new destination')
-    return restore_backup.recover(args)
+    restore_backup.recover(args, prompt=getattr(args, 'prompt', None), report=getattr(args, 'report', print))
+
+
+@workspace_operation
+def backup_workspace(args):
+    return create_backup.create(args.folder.resolve(), args.to, args.portable_key, authorizer(args),
+                                prompt=getattr(args, 'prompt', None))
 
 
 def backup_action(args):
-    archive, key = create_backup.create(args.folder.resolve(), args.to, args.portable_key, authorized)
+    archive, key = backup_workspace(args)
     print(f'Backup verified and saved to {archive}')
     print(f'Recovery key saved to {key}')
 

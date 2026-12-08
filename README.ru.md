@@ -4,7 +4,7 @@
 
 COLDWIRE разворачивает VPN AmneziaWG 3.1 на двух серверах. Клиент запрашивает допуск на входном узле по протоколу Single Packet Authorization (SPA). Входной узел пересылает пакеты AmneziaWG на выходной, где завершается туннель. Сайты, открытые через туннель, видят IP выходного узла.
 
-[Скачать панель](https://github.com/bgunn9in/coldwire/releases/latest) · [Установить серверы](docs/ru/access-panel.md) · [Установить VPN-клиент](https://github.com/bgunn9in/COLDWIRE-amnezia-client/blob/feature/spa-admission/docs/spa.ru.md)
+[Графическая панель](docs/ru/desktop-admin.md) · [Скачать консольную панель](https://github.com/bgunn9in/coldwire/releases/latest) · [Установить VPN-клиент](https://github.com/bgunn9in/COLDWIRE-amnezia-client/blob/feature/spa-admission/docs/spa.ru.md)
 
 В предварительной версии панели появился отчёт о работе узлов A и B. [Скачать сборку](https://github.com/bgunn9in/coldwire/releases/tag/preview-panel-diagnostics-20261128) · [Сохранить отчёт](docs/ru/access-panel.md#отчёт-о-работе-реле)
 
@@ -20,7 +20,7 @@ COLDWIRE разворачивает VPN AmneziaWG 3.1 на двух сервер
 
 Понадобятся два VPS на amd64 с Ubuntu 22.04, 24.04 или 26.04 LTS либо Debian 12 или 13. На обоих серверах COLDWIRE работает напрямую через systemd, без Docker.
 
-Установщик также служит панелью администрирования. Запустите его на Windows или одной из поддерживаемых версий Linux с CPython 3.10 или новее и клиентом OpenSSH.
+В [графической панели](docs/ru/desktop-admin.md) можно установить релей или открыть готовую папку оператора на Windows, Linux и macOS. Для консольного установщика нужны CPython 3.10 или новее и клиент OpenSSH.
 
 1. Скачайте и распакуйте `COLDWIRE-Access-Panel.zip` из [последнего релиза](https://github.com/bgunn9in/coldwire/releases/latest).
 2. Откройте `COLDWIRE-Admin.cmd` в Windows или выполните `bash COLDWIRE-Admin.sh` в Linux. Для новой установки выберите **Install COLDWIRE** и введите IPv4, логин и пароль SSH для каждого VPS. Если SSH работает на другом порту, добавьте к адресу `:порт`.

@@ -145,7 +145,7 @@ def dns_lookup(domain):
         return [str(ip.IPv4Address(a["data"])) for a in data.get("Answer", []) if a["type"] == 1]
 
 
-def live_sources():
+def live_sources(*, report=print):
     with source("RIPEstat"):
         country = json.loads(fetch(RIPE))
         if country.get("status") != "ok" or country.get("data_call_name") != "country-resource-list":
@@ -196,7 +196,7 @@ def live_sources():
             addresses.update(values)
     if len(addresses) < 30:
         raise SourceError("Service catalog and DNS returned too few service addresses")
-    print(f"RIPE snapshot: {snapshot}; catalog commit: {commit}; {selected} catalog domains; {len(missing)} DNS fallbacks")
+    report(f"RIPE snapshot: {snapshot}; catalog commit: {commit}; {selected} catalog domains; {len(missing)} DNS fallbacks")
     return exact, collapse(protected), sorted(addresses)
 
 
@@ -214,7 +214,7 @@ def previous_prefixes(folder):
     return previous
 
 
-def publish(output, full, services, previous=None):
+def publish(output, full, services, previous=None, *, report=print):
     # Publish into a NEW directory: failure never replaces either known working list.
     output = output.resolve()
     if output.exists():
@@ -225,10 +225,10 @@ def publish(output, full, services, previous=None):
         for name, networks in zip(LIST_NAMES, (full, services)):
             raw = encode(networks)
             (staging / f"{name}.amnezia.json").write_bytes(raw)
-            print(f"{name}: {len(networks)} entries, {legacy_routes(networks)} legacy routes, SHA256 {hashlib.sha256(raw).hexdigest()}")
+            report(f"{name}: {len(networks)} entries, {legacy_routes(networks)} legacy routes, SHA256 {hashlib.sha256(raw).hexdigest()}")
             if previous is not None:
                 current = set(networks)
-                print(f"{name}: {len(current - previous[name])} added, {len(previous[name] - current)} removed IPv4 prefixes")
+                report(f"{name}: {len(current - previous[name])} added, {len(previous[name] - current)} removed IPv4 prefixes")
         staging.rename(output)
     finally:
         if staging.exists():
@@ -248,6 +248,7 @@ def parser_options(parser):
 
 
 def generate(args):
+    report = getattr(args, "report", print)
     output = args.output or Path("generated") / datetime.now(timezone.utc).strftime("ru-lists-%Y%m%d-%H%M%S-%f")
     try:
         if output.exists():
@@ -259,9 +260,9 @@ def generate(args):
             exact = read_networks(ROOT / "data/ru-networks.txt")
             protected = read_networks(ROOT / "data/protected-vpn-networks.txt")
             addresses = (ROOT / "data/service-addresses.txt").read_text().split()
-            print(f"RIPE snapshot: {BUNDLED_RIPE_DATE} (bundled)")
+            report(f"RIPE snapshot: {BUNDLED_RIPE_DATE} (bundled)")
         else:
-            exact, protected, addresses = live_sources()
+            exact, protected, addresses = live_sources(report=report) if hasattr(args, "report") else live_sources()
         if exact != collapse(exact) or not exact or not protected or not addresses:
             raise ValueError("Invalid source snapshot")
         if any(a in LOOPBACK or contains(exact, ip.IPv4Network((a, 32))) for a in required):
@@ -272,11 +273,14 @@ def generate(args):
             raise ValueError(f"Expanded list exceeds {DIRECT_ROUTE_BUDGET} legacy Android routes")
         if any(contains(services, ip.IPv4Network(f"{a}/32")) for a in required):
             raise ValueError("Protected address in compact list")
-        print(f"All {len(exact)} RU/local prefixes preserved; additionally {added:,} foreign addresses ({100 * added / 2**32:.3f}% of IPv4) bypass VPN in ru-direct")
-        publish(output, full, services, previous)
-        print(f"Lists saved to {output.resolve()}")
+        report(f"All {len(exact)} RU/local prefixes preserved; additionally {added:,} foreign addresses ({100 * added / 2**32:.3f}% of IPv4) bypass VPN in ru-direct")
+        publish(output, full, services, previous, report=report)
+        report(f"Lists saved to {output.resolve()}")
     except (OSError, ValueError, KeyError, TypeError) as error:
-        print(f"Update failed: {error}. Existing lists were not replaced.", file=sys.stderr)
+        if hasattr(args, "report"):
+            report(f"Update failed: {error}. Existing lists were not replaced.")
+        else:
+            print(f"Update failed: {error}. Existing lists were not replaced.", file=sys.stderr)
         return ONLINE_SOURCE_FAILED if isinstance(error, SourceError) else 1
     return 0
 

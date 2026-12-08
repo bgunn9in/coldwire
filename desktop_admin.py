@@ -1,0 +1,820 @@
+#!/usr/bin/env python3
+"""COLDWIRE desktop access panel."""
+
+import argparse
+from concurrent.futures import Future
+from datetime import datetime
+from ipaddress import IPv4Address
+import json
+import os
+from pathlib import Path
+from queue import Empty, Queue
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+import zlib
+
+import paramiko
+
+import coldwire_access as panel
+from deploy import fingerprint
+from desktop_files import copy_private, issue_and_export, regular
+from desktop_icons import icon
+from exit_config import replace_private, write_private
+from operator_lock import locked
+import restore_backup
+import update_lists
+
+
+BG, SURFACE, EDGE = '#070d13', '#0e1922', '#2d4653'
+TEXT, MUTED, MINT, BLUE = '#e6f1f5', '#a5bac5', '#66dbb2', '#67b7ff'
+RED, AMBER = '#ff929c', '#ffc675'
+PAGES = (
+    ('nodes', 'Узлы A и B'), ('users', 'Пользователи'), ('files', 'Файлы и копии'),
+    ('routes', 'Маршруты'), ('log', 'Журнал'), ('settings', 'Настройки'),
+)
+DEVICE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,47}')
+VPN_FILES = [('Профиль VPN', '*.vpn')]
+BACKUP_FILES = [('Резервная копия COLDWIRE', '*.cwbackup')]
+
+
+class Canceled(Exception):
+    pass
+
+
+class Form(simpledialog.Dialog):
+    def __init__(self, parent, title, fields, hint=''):
+        self.fields, self.hint, self.result = fields, hint, None
+        super().__init__(parent, title)
+
+    def body(self, frame):
+        self.configure(bg=BG)
+        frame.configure(bg=SURFACE)
+        if self.hint:
+            ttk.Label(frame, text=self.hint, wraplength=480).grid(row=0, columnspan=2, sticky='w', pady=(4, 12))
+        self.entries = {}
+        for row, (key, label, initial, hide) in enumerate(self.fields, 1):
+            ttk.Label(frame, text=label).grid(row=row, column=0, sticky='w', padx=(4, 12), pady=4)
+            entry = ttk.Entry(frame, width=35, show='•' if hide else '')
+            entry.insert(0, initial)
+            entry.grid(row=row, column=1, sticky='ew', pady=4)
+            self.entries[key] = entry
+        return next(iter(self.entries.values()))
+
+    def buttonbox(self):
+        buttons = ttk.Frame(self, padding=(12, 4, 12, 12))
+        buttons.pack(fill='x')
+        ttk.Button(buttons, text='Отмена', command=self.cancel).pack(side='right', padx=4)
+        ttk.Button(buttons, text='Продолжить', style='Primary.TButton', command=self.ok).pack(side='right')
+        self.bind('<Return>', self.ok)
+        self.bind('<Escape>', self.cancel)
+
+    def apply(self):
+        self.result = {key: entry.get() for key, entry in self.entries.items()}
+
+
+def host_identity(server):
+    with socket.create_connection((server.host, server.port), timeout=12) as connection:
+        with paramiko.Transport(connection) as transport:
+            transport.banner_timeout = 12
+            transport.start_client(timeout=12)
+            return fingerprint(transport.get_remote_server_key())
+
+
+def launch_terminal(command, *, cwd):
+    if sys.platform == 'win32':
+        return subprocess.call(command, cwd=cwd, creationflags=subprocess.CREATE_NEW_CONSOLE)
+    if sys.platform == 'darwin':
+        with tempfile.TemporaryDirectory(prefix='coldwire-terminal-') as tmp:
+            script = Path(tmp) / 'COLDWIRE-SSH.command'
+            script.write_text('#!/bin/sh\ncd ' + shlex.quote(str(cwd)) + ' || exit\nexec ' + shlex.join(command) + '\n')
+            script.chmod(0o700)
+            return subprocess.call(['open', '-n', '-W', '-a', 'Terminal', str(script)])
+    for terminal, options in (('gnome-terminal', ['--wait', '--']), ('xterm', ['-e']),
+                              ('x-terminal-emulator', ['-e'])):
+        if shutil.which(terminal):
+            return subprocess.call([terminal, *options, *command], cwd=cwd)
+    raise OSError('Установите GNOME Terminal или xterm, чтобы открыть SSH.')
+
+
+class Admin:
+    def __init__(self, root, home, folder=None, *, allow_private=False):
+        self.root, self.home = root, home
+        self.allow_private = allow_private
+        self.events = Queue()
+        self.running, self.page = False, 'nodes'
+        self.status_rows, self.records, self.manifest = {}, {}, {}
+        self.files, self.log = {}, []
+        self.prefs_path = home / 'desktop.json'
+        self.prefs = {'backup_folders': [], 'list_folders': [], 'export_files': []}
+        self.folder = folder
+        root.title('COLDWIRE Admin')
+        root.geometry('1100x720')
+        root.minsize(890, 600)
+        root.configure(bg=BG)
+        root.protocol('WM_DELETE_WINDOW', self.close)
+        self.theme()
+        self.icons = {name: icon(root, name, 2) for name, _ in PAGES}
+        self.icons.update({name: icon(root, name) for name in ('copy', 'restore', 'archive', 'delete')})
+        self.mark = icon(root, 'app', 3)
+        root.iconphoto(True, self.mark)
+        self.notice = tk.StringVar(value='Готово')
+        self.context = tk.StringVar(value='')
+        self.build()
+        try:
+            if regular(self.prefs_path):
+                settings = json.loads(self.prefs_path.read_text(encoding='utf-8'))
+                for key in self.prefs:
+                    if isinstance(settings.get(key), list):
+                        self.prefs[key] = [value for value in settings[key] if isinstance(value, str)]
+                if folder is None and isinstance(settings.get('operator'), str):
+                    self.folder = Path(settings['operator'])
+        except (OSError, ValueError, AttributeError) as error:
+            self.record(f'Не удалось прочитать настройки: {error}')
+        if self.folder is None:
+            for candidate in (home / 'access-panel', panel.ROOT / 'private/coldwire-installation'):
+                if regular(candidate / 'operator.json'):
+                    self.folder = candidate
+                    break
+        self.show('nodes')
+        root.after(40, self.drain)
+
+    def theme(self):
+        style = ttk.Style(self.root)
+        style.theme_use('clam')
+        style.configure('.', background=SURFACE, foreground=TEXT, font=('TkDefaultFont', 10))
+        style.configure('TFrame', background=BG)
+        style.configure('Surface.TFrame', background=SURFACE)
+        style.configure('TLabel', background=BG)
+        style.configure('Brand.TLabel', background=SURFACE, font=('TkFixedFont', 17, 'bold'))
+        style.configure('Muted.TLabel', foreground=MUTED)
+        style.configure('Title.TLabel', font=('TkDefaultFont', 19, 'bold'))
+        style.configure('Status.TLabel', background=SURFACE, foreground=MINT)
+        style.configure('TButton', background=SURFACE, bordercolor=EDGE, lightcolor=EDGE,
+                        darkcolor=EDGE, focuscolor=BLUE, padding=(9, 6), anchor='center')
+        style.map('TButton', background=[('pressed', EDGE), ('active', '#142631')],
+                  foreground=[('disabled', MUTED)])
+        style.configure('Primary.TButton', background='#15535d')
+        style.map('Primary.TButton', background=[('active', '#1d6975')])
+        style.configure('Danger.TButton', foreground=RED)
+        style.configure('Nav.TButton', anchor='w', padding=(10, 9))
+        style.configure('Current.Nav.TButton', background='#15535d')
+        style.configure('TEntry', fieldbackground=BG, insertcolor=TEXT, bordercolor=EDGE)
+        style.map('TEntry', bordercolor=[('focus', BLUE)])
+        style.configure('Treeview', background=SURFACE, fieldbackground=SURFACE, bordercolor=EDGE,
+                        rowheight=32)
+        style.configure('Treeview.Heading', background='#142631', foreground=MUTED)
+        style.map('Treeview', background=[('selected', '#15535d')], foreground=[('selected', TEXT)])
+
+    def build(self):
+        header = ttk.Frame(self.root, style='Surface.TFrame', padding=(17, 10))
+        header.pack(fill='x')
+        ttk.Label(header, text='COLDWIRE', image=self.mark, compound='left',
+                  style='Brand.TLabel').pack(side='left')
+        ttk.Label(header, text='Панель управления', background=SURFACE, foreground=MUTED).pack(side='left', padx=16)
+        body = ttk.Frame(self.root)
+        body.pack(fill='both', expand=True)
+        nav = ttk.Frame(body, style='Surface.TFrame', padding=(9, 15))
+        nav.pack(side='left', fill='y')
+        self.navigation = {}
+        for name, label in PAGES:
+            button = ttk.Button(nav, text='  ' + label, image=self.icons[name], compound='left',
+                                style='Nav.TButton', width=19, command=lambda name=name: self.show(name))
+            button.pack(fill='x', pady=2)
+            self.navigation[name] = button
+        self.content = ttk.Frame(body, padding=(21, 17))
+        self.content.pack(side='left', fill='both', expand=True)
+        status = ttk.Frame(self.root, style='Surface.TFrame', padding=(15, 7))
+        status.pack(fill='x')
+        ttk.Label(status, textvariable=self.notice, style='Status.TLabel').pack(side='left')
+        ttk.Label(status, textvariable=self.context, background=SURFACE, foreground=MUTED).pack(side='right')
+
+    def record(self, message):
+        self.log.append(f'{datetime.now():%H:%M:%S}  {message}')
+        if self.page == 'log' and hasattr(self, 'journal') and self.journal.winfo_exists():
+            self.journal.configure(state='normal')
+            self.journal.insert('end', self.log[-1] + '\n')
+            self.journal.see('end')
+            self.journal.configure(state='disabled')
+
+    def write_prefs(self):
+        if not self.home.is_dir():
+            self.home.mkdir(parents=True, mode=0o700)
+            restore_backup.restrict_directory(self.home)
+        settings = self.prefs | {'operator': str(self.folder) if self.folder else None}
+        replace_private(self.prefs_path, json.dumps(settings, indent=2, ensure_ascii=False) + '\n')
+
+    def reload(self):
+        self.manifest, self.records = {}, {}
+        if self.folder and regular(self.folder / 'operator.json'):
+            try:
+                manifest = json.loads((self.folder / 'operator.json').read_text(encoding='utf-8'))
+                assert_operator(manifest)
+                self.manifest = manifest
+                records = panel.load_devices(self.folder / 'devices.json')
+                if any(not DEVICE_NAME.fullmatch(name) or not DEVICE_NAME.fullmatch(record['user'])
+                       for name, record in records.items()):
+                    raise ValueError('Недопустимое имя в реестре устройств.')
+                self.records = records
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                self.record(f'Не удалось открыть реестр оператора: {error}')
+        label = self.folder.name if self.manifest else 'Оператор не выбран'
+        self.context.set(label)
+
+    def show(self, page):
+        self.page = page
+        self.reload()
+        for name, button in self.navigation.items():
+            button.configure(style='Current.Nav.TButton' if name == page else 'Nav.TButton')
+        for child in self.content.winfo_children():
+            child.destroy()
+        ttk.Label(self.content, text=dict(PAGES)[page], style='Title.TLabel').pack(anchor='w', pady=(0, 10))
+        getattr(self, page + '_page')()
+
+    def button(self, row, label, command, style='TButton', picture=None, enabled=True):
+        button = ttk.Button(row, text=label, command=lambda: self.safe(command), style=style,
+                            image=self.icons.get(picture, ''), compound='left')
+        button.pack(side='left', padx=(0, 7), pady=4)
+        if not enabled:
+            button.state(['disabled'])
+        return button
+
+    def row(self):
+        frame = ttk.Frame(self.content)
+        frame.pack(fill='x', pady=3)
+        return frame
+
+    def table(self, columns):
+        frame = ttk.Frame(self.content)
+        frame.pack(fill='both', expand=True, pady=(8, 2))
+        tree = ttk.Treeview(frame, columns=tuple(k for k, _, _ in columns), show='headings', selectmode='browse')
+        scrollbar = ttk.Scrollbar(frame, orient='vertical', command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side='right', fill='y')
+        tree.pack(side='left', fill='both', expand=True)
+        for key, heading, width in columns:
+            tree.heading(key, text=heading)
+            tree.column(key, width=width, minwidth=60)
+        return tree
+
+    def safe(self, action):
+        if self.running:
+            self.notice.set('Дождитесь завершения операции')
+            return
+        try:
+            action()
+        except Canceled:
+            self.notice.set('Отменено')
+        except (OSError, ValueError, KeyError, TypeError, zlib.error) as error:
+            self.failure(error)
+
+    def failure(self, error):
+        self.notice.set('Ошибка операции')
+        self.record(str(error))
+        messagebox.showerror('COLDWIRE', str(error), parent=self.root)
+
+    def confirm(self, title, text):
+        if not messagebox.askyesno(title, text, parent=self.root, default='no'):
+            raise Canceled()
+
+    def form(self, title, fields, hint=''):
+        result = Form(self.root, title, fields, hint).result
+        if result is None:
+            raise Canceled()
+        return result
+
+    def choose(self, picker, **options):
+        result = picker(parent=self.root, **options)
+        if not result:
+            raise Canceled()
+        return Path(result).expanduser().absolute()
+
+    def new_folder(self, title, initial):
+        directory = self.choose(filedialog.askdirectory, title=title, mustexist=True)
+        name = self.form(title, [('name', 'Имя новой папки', initial, False)])['name'].strip()
+        if not name or Path(name).name != name or name in ('.', '..') or any(c in name for c in '/\\:'):
+            raise ValueError('Укажите имя папки без разделителей пути.')
+        destination = directory / name
+        if os.path.lexists(destination):
+            raise ValueError('Выберите новое имя папки.')
+        return destination
+
+    def ask_on_main(self, action):
+        result = Future()
+        self.events.put(('question', (action, result)))
+        return result.result()
+
+    def prompt(self, label):
+        return self.ask_on_main(lambda: self.form('Пароль', [('value', label, '', True)])['value'])
+
+    def report(self, text):
+        self.events.put(('log', text))
+
+    def run(self, label, work, done=None):
+        self.running = True
+        self.notice.set(label + '…')
+        self.record(label)
+        def worker():
+            try:
+                result = work()
+            except Exception as error:
+                self.events.put(('error', error))
+            else:
+                self.events.put(('done', (label, done, result)))
+        Thread(target=worker, daemon=True).start()
+
+    def drain(self):
+        try:
+            while True:
+                kind, value = self.events.get_nowait()
+                if kind == 'question':
+                    callback, result = value
+                    try:
+                        result.set_result(callback())
+                    except Exception as error:
+                        result.set_exception(error)
+                    continue
+                if kind == 'log':
+                    self.record(value)
+                    continue
+                self.running = False
+                if kind == 'error':
+                    if isinstance(value, Canceled):
+                        self.notice.set('Отменено')
+                    else:
+                        self.failure(value)
+                    self.show(self.page)
+                    continue
+                label, done, result = value
+                self.notice.set('Готово: ' + label)
+                self.record('Завершено: ' + label)
+                if done:
+                    self.safe(lambda: done(result))
+                self.show(self.page)
+        except Empty:
+            pass
+        self.root.after(40, self.drain)
+
+    def close(self):
+        if self.running:
+            self.notice.set('Дождитесь завершения операции')
+        else:
+            self.root.destroy()
+
+    def operator_args(self, **options):
+        if not self.manifest:
+            raise ValueError('Откройте папку оператора.')
+        return argparse.Namespace(folder=self.folder, prompt=self.prompt, report=self.report, **options)
+
+    def message(self, result):
+        self.record(result)
+        messagebox.showinfo('COLDWIRE', result, parent=self.root)
+
+    def nodes_page(self):
+        if not self.manifest:
+            ttk.Label(self.content, text='Установите COLDWIRE на два сервера или откройте существующую папку оператора.',
+                      style='Muted.TLabel', wraplength=570).pack(anchor='w', pady=(3, 12))
+            actions = self.row()
+            self.button(actions, 'Новая установка', self.install, 'Primary.TButton')
+            self.button(actions, 'Открыть папку оператора', self.open_operator)
+            return
+        actions = self.row()
+        self.button(actions, 'Проверить узлы', self.refresh_status, 'Primary.TButton')
+        self.button(actions, 'SSH на A', lambda: self.ssh('entry'))
+        self.button(actions, 'SSH на B', lambda: self.ssh('exit'))
+        self.button(actions, 'Сохранить отчёт', self.save_status, enabled=bool(self.status_rows))
+        table = self.table((('role', 'Узел', 115), ('host', 'Адрес SSH', 160),
+                            ('ssh', 'SSH', 115), ('firewall', 'Брандмауэр', 200)))
+        firewall = {'confirmed': 'Подтверждён', 'staged': 'Ожидает подтверждения', 'missing': 'Правила отсутствуют'}
+        for entry in self.manifest['ssh']:
+            role = entry['role']
+            status = self.status_rows.get(role, {})
+            table.insert('', 'end', values=('A · Вход' if role == 'entry' else 'B · Выход',
+                                           f'{entry["host"]}:{entry["port"]}', status.get('ssh', 'Не проверен'),
+                                           firewall.get(status.get('firewall'), 'Не проверен')))
+        existing, native, unit, _ = panel.panel_backends(self.manifest)
+        if existing and unit == panel.PILOT_SPA:
+            actions = self.row()
+            self.button(actions, 'Состояние миграции B', lambda: self.migrate('status'))
+            if native is None:
+                self.button(actions, 'Перенести B на systemd', lambda: self.migrate('stage'))
+                self.button(actions, 'Подтвердить', lambda: self.migrate('confirm'))
+                self.button(actions, 'Откатить', lambda: self.migrate('rollback'), 'Danger.TButton')
+
+    def choose_operator(self, folder):
+        if not regular(folder / 'operator.json'):
+            raise ValueError('В выбранной папке отсутствует operator.json.')
+        assert_operator(json.loads((folder / 'operator.json').read_text(encoding='utf-8')))
+        self.folder, self.status_rows = folder, {}
+        self.write_prefs()
+        self.show('nodes')
+
+    def open_operator(self):
+        self.choose_operator(self.choose(filedialog.askdirectory, title='Папка оператора COLDWIRE'))
+
+    def install(self):
+        fields = []
+        for prefix, role in (('entry', 'Вход A'), ('exit', 'Выход B')):
+            fields += [(prefix, f'{role} · IPv4[:порт SSH]', '', False),
+                       (prefix + '_user', f'{role} · логин', 'root', False),
+                       (prefix + '_password', f'{role} · пароль', '', True)]
+        values = self.form('Установка COLDWIRE', fields, 'Если порт SSH не указан, используется 22.')
+        if any(not value for value in values.values()):
+            raise ValueError('Заполните адрес, логин и пароль для обоих серверов.')
+        folder = self.new_folder('Где сохранить папку оператора', 'coldwire-operator')
+        args = argparse.Namespace(folder=folder, strict_host_keys=True,
+                                  allow_private_endpoint=self.allow_private, **values)
+        def install_verified():
+            for role in ('entry', 'exit'):
+                server = panel.read_server(role, args)
+                identity = host_identity(server)
+                self.ask_on_main(lambda: self.confirm('Проверка ключа узла',
+                    f'{server.host}:{server.port}\n\n{identity}\n\n'
+                    'Сверьте отпечаток с ключом в консоли провайдера перед отправкой пароля. Совпадает?'))
+                setattr(args, role + '_fingerprint', identity)
+            panel.install(args)
+            return folder
+        self.run('Установка COLDWIRE', install_verified, self.choose_operator)
+
+    def refresh_status(self):
+        args = self.operator_args()
+        self.status_rows = {}
+        self.run('Проверка узлов', lambda: panel.inspect_status(args),
+                 lambda rows: self.status_rows.update((row['role'], row) for row in rows))
+
+    def save_status(self):
+        output = self.choose(filedialog.asksaveasfilename, title='Сохранить отчёт без адресов и ключей',
+                             initialfile='coldwire-status.json', defaultextension='.json')
+        write_private(output, json.dumps({'checked': datetime.now().astimezone().isoformat(),
+                                         'nodes': list(self.status_rows.values())}, indent=2) + '\n')
+        self.notice.set('Отчёт сохранён')
+
+    def ssh(self, role):
+        args = self.operator_args(node=role, remote_command=[])
+        def login():
+            if panel.ssh(args, invoke=launch_terminal):
+                raise OSError('Терминал SSH завершился с ошибкой. Проверьте сообщение в окне SSH.')
+        self.run('Сеанс SSH ' + ('A' if role == 'entry' else 'B'), login)
+
+    def migrate(self, action):
+        prompts = {
+            'stage': 'Перенести AmneziaWG на systemd? Без подтверждения B вернётся к исходной настройке через 10 минут.',
+            'confirm': 'SSH и ранее выданный профиль проверены после переноса B?',
+            'rollback': 'Восстановить прежнюю конфигурацию B сейчас?',
+        }
+        if action in prompts:
+            self.confirm('Миграция B', prompts[action])
+        args = self.operator_args(action=action, timeout=600)
+        self.run('Миграция B', lambda: panel.migrate_exit(args))
+
+    def users_page(self):
+        actions = self.row()
+        active = bool(self.manifest)
+        self.button(actions, 'Добавить устройство', self.add_device, 'Primary.TButton', enabled=active)
+        self.button(actions, 'Импорт .vpn', self.import_device, enabled=active)
+        actions = self.row()
+        self.button(actions, 'Отозвать устройство', lambda: self.revoke(False), 'Danger.TButton', enabled=active)
+        self.button(actions, 'Отозвать всё у пользователя', lambda: self.revoke(True), 'Danger.TButton', enabled=active)
+        self.users = self.table((('user', 'Пользователь', 190), ('device', 'Устройство', 185), ('file', 'Локальный профиль', 250)))
+        for device, record in sorted(self.records.items(), key=lambda item: (item[1]['user'], item[0])):
+            profiles = (device + '.vpn', device + '-coldwire.vpn')
+            profile = next((name for name in profiles if regular(self.folder / name)), 'Файл отсутствует')
+            self.users.insert('', 'end', iid=device, values=(record['user'], device, profile))
+
+    def device_fields(self):
+        fields = [('user', 'Пользователь', '', False), ('name', 'Устройство', '', False)]
+        result = self.form('Пользователь и устройство', fields, 'Используйте 1–48 латинских букв, цифр, дефисов или подчёркиваний. Первым символом должна быть буква или цифра.')
+        result = {key: value.strip() for key, value in result.items()}
+        if not all(DEVICE_NAME.fullmatch(value) for value in result.values()):
+            raise ValueError('Проверьте имя пользователя и устройства.')
+        return result
+
+    def destination(self, name):
+        destination = self.choose(filedialog.asksaveasfilename, title='Куда сохранить профиль',
+                                  initialfile=name + '.vpn', defaultextension='.vpn', filetypes=VPN_FILES)
+        if os.path.lexists(destination):
+            raise ValueError('Файл уже существует. Выберите другое имя.')
+        if destination.suffix.lower() != '.vpn':
+            raise ValueError('Профиль должен иметь расширение .vpn.')
+        return destination
+
+    def add_device(self):
+        values = self.device_fields()
+        destination = self.destination(values['name'])
+        args = self.operator_args(action='add', **values)
+        stored = args.folder / (args.name + '.vpn')
+        self.run('Создание устройства', lambda: issue_and_export(lambda: panel.manage(args), stored, destination),
+                 lambda result: self.profile_ready(result, destination))
+
+    def import_device(self):
+        values = self.device_fields()
+        source = self.choose(filedialog.askopenfilename, title='Исходный профиль AmneziaVPN', filetypes=VPN_FILES)
+        original = panel.decode(source.read_bytes())
+        needs_donor = (not panel.awg_section(original).get('last_config')
+                       and bool({'userName', 'password', 'sshKey'} & original.keys()))
+        donor = self.choose(filedialog.askopenfilename, title='Соответствующий клиентский профиль', filetypes=VPN_FILES) if needs_donor else None
+        destination = self.destination(values['name'] + '-coldwire')
+        args = self.operator_args(source=source, client_profile=donor, output=None, **values)
+        stored = args.folder / (args.name + '-coldwire.vpn')
+        def enroll():
+            if os.path.lexists(stored):
+                raise ValueError('Локальный профиль уже существует. Выберите его в «Файлы и копии».')
+            return issue_and_export(lambda: panel.import_profile(args), stored, destination)
+        self.run('Импорт профиля', enroll, lambda result: self.profile_ready(result, destination))
+
+    def profile_ready(self, result, destination):
+        if regular(destination):
+            self.remember('export_files', destination)
+        self.message(result)
+
+    def revoke(self, all_devices):
+        selected = self.users.selection()
+        if not selected:
+            raise ValueError('Выберите устройство в таблице.')
+        name = self.records[selected[0]]['user'] if all_devices else selected[0]
+        subject = f'все устройства пользователя {name}' if all_devices else f'устройство {name}'
+        self.confirm('Отзыв доступа', f'Отозвать {subject}? Ранее выданные профили перестанут подключаться.')
+        args = self.operator_args(action='revoke-user' if all_devices else 'revoke', name=name, user=None)
+        self.run('Отзыв доступа', lambda: panel.manage(args))
+
+    def files_page(self):
+        actions = self.row()
+        self.button(actions, 'Создать копию A и B', self.backup, 'Primary.TButton', 'archive', bool(self.manifest))
+        self.button(actions, 'Открыть архив…', self.open_backup, picture='restore')
+        self.button(actions, 'Добавить папку копий', self.add_backup_folder)
+        actions = self.row()
+        self.button(actions, 'Копировать в…', self.copy_file, picture='copy')
+        self.button(actions, 'Удалить локально', self.delete_file, 'Danger.TButton', 'delete')
+        self.button(actions, 'Проверить или восстановить', self.backup_selected, picture='restore')
+        self.file_table = self.table((('kind', 'Тип', 150), ('name', 'Файл', 240), ('folder', 'Папка', 340)))
+        self.files = {}
+        def add(kind, path):
+            if regular(path) and path not in self.files.values():
+                iid = str(len(self.files))
+                self.files[iid] = path
+                self.file_table.insert('', 'end', iid=iid, values=(kind, path.name, str(path.parent)))
+        add('Настройки панели', self.prefs_path)
+        if self.folder and self.manifest:
+            for name in ('operator.json', 'devices.json', 'known_hosts'):
+                add('Настройки оператора', self.folder / name)
+            for path in sorted(self.folder.glob('*.vpn')):
+                add('Профиль VPN', path)
+        for directory in [self.home / 'backups', *map(Path, self.prefs['backup_folders'])]:
+            for path in sorted(directory.glob('*.cwbackup'), reverse=True):
+                add('Резервная копия', path)
+        for path in sorted((self.home / 'backup-keys').glob('*.key.*'), reverse=True):
+            if path.name.endswith(('.cwkey', '.dpapi')):
+                add('Ключ восстановления', path)
+        for directory in map(Path, self.prefs['list_folders']):
+            for name in update_lists.LIST_NAMES:
+                add('Список исключений', directory / (name + '.amnezia.json'))
+        for path in map(Path, self.prefs['export_files']):
+            if path.suffix.lower() == '.vpn':
+                add('Профиль VPN', path)
+
+    def add_backup_folder(self):
+        directory = self.choose(filedialog.askdirectory, title='Папка резервных копий')
+        self.remember('backup_folders', directory)
+        self.show('files')
+
+    def remember(self, key, path):
+        if str(path) not in self.prefs[key]:
+            self.prefs[key].append(str(path))
+            self.write_prefs()
+
+    def selected_file(self):
+        selection = self.file_table.selection()
+        if not selection or not regular(self.files[selection[0]]):
+            raise ValueError('Выберите файл в таблице.')
+        return self.files[selection[0]]
+
+    def copy_file(self):
+        source = self.selected_file()
+        directory = self.choose(filedialog.askdirectory, title='Папка для копирования')
+        self.run('Копирование файла', lambda: copy_private(source, directory / source.name))
+
+    def delete_file(self):
+        path = self.selected_file()
+        text = f'Удалить {path.name} с этого компьютера? Это действие нельзя отменить.'
+        if path.name.endswith(('.cwkey', '.dpapi')):
+            text += '\nКопия может стать недоступна без другого ключа восстановления.'
+        if path.name in ('devices.json', 'known_hosts'):
+            text += '\nДоступ на серверах сохранится, но панель потеряет часть сведений об установке.'
+        self.confirm('Удаление файла', text)
+        if self.folder and path.parent == self.folder:
+            with locked(self.folder):
+                path.unlink()
+                if path.name == 'operator.json':
+                    self.folder, self.status_rows = None, {}
+                    self.write_prefs()
+        else:
+            path.unlink()
+            if path == self.prefs_path:
+                self.prefs = {key: [] for key in self.prefs}
+                self.folder, self.status_rows = None, {}
+            elif str(path) in self.prefs['export_files']:
+                self.prefs['export_files'].remove(str(path))
+                self.write_prefs()
+        self.show('files')
+
+    def backup(self):
+        directory = self.choose(filedialog.askdirectory, title='Куда сохранить зашифрованную копию A, B и папки оператора')
+        portable = os.name != 'nt' or messagebox.askyesno('Ключ восстановления',
+            'Защитить ключ паролем, чтобы использовать его на другом компьютере?\n'
+            'При выборе «Нет» Windows привяжет ключ к вашей учётной записи.', default='yes', parent=self.root)
+        args = self.operator_args(to=directory, portable_key=portable)
+        def saved(paths):
+            archive, key = paths
+            self.remember('backup_folders', archive.parent)
+            self.message(f'Копия: {archive}\nКлюч: {key}\nХраните их отдельно.')
+        self.run('Создание резервной копии', lambda: panel.backup_workspace(args), saved)
+
+    def backup_selected(self):
+        path = self.selected_file()
+        if path.suffix != '.cwbackup':
+            raise ValueError('Выберите файл .cwbackup.')
+        self.restore_dialog(path)
+
+    def open_backup(self):
+        self.restore_dialog(self.choose(filedialog.askopenfilename, title='Архив COLDWIRE', filetypes=BACKUP_FILES))
+
+    def restore_dialog(self, archive):
+        window = tk.Toplevel(self.root, bg=BG)
+        window.title('Резервная копия COLDWIRE')
+        window.transient(self.root)
+        window.grab_set()
+        ttk.Label(window, text=archive.name, padding=12).pack(anchor='w')
+        actions = ttk.Frame(window, padding=12)
+        actions.pack(fill='x')
+        for label, action in (('Проверить', 'check'), ('Восстановить оператора', 'operator'),
+                              ('Извлечь файлы A и B', 'export-nodes'), ('Сохранить переносимый ключ', 'portable-key')):
+            def choose(action=action):
+                window.destroy()
+                self.restore(archive, action)
+            self.button(actions, label, choose)
+        window.bind('<Escape>', lambda _: window.destroy())
+
+    def restore(self, archive, action):
+        path = restore_backup.recovery_key_path(archive)
+        key = None
+        if not regular(path) or not messagebox.askyesno('Ключ восстановления',
+                'Использовать локальный ключ, соответствующий архиву?', parent=self.root):
+            key = self.choose(filedialog.askopenfilename, title='Ключ восстановления',
+                              filetypes=[('Ключ COLDWIRE', '*.cwkey *.dpapi'), ('Все файлы', '*')])
+        destination = None
+        if action == 'portable-key':
+            destination = self.choose(filedialog.asksaveasfilename, title='Сохранить ключ',
+                                      initialfile=archive.stem + '.cwkey', defaultextension='.cwkey')
+        elif action != 'check':
+            destination = self.new_folder('Куда восстановить файлы', archive.stem + '-' + action)
+        args = argparse.Namespace(action=action, backup=archive, key=key, to=destination)
+        def recovered(result):
+            self.message('Архив проверен.' if destination is None else f'Файлы сохранены: {destination}')
+            if action == 'operator' and messagebox.askyesno('Папка оператора', 'Открыть восстановленную папку?',
+                                                           parent=self.root):
+                self.choose_operator(destination)
+        self.run('Восстановление из копии', lambda: restore_backup.recover(args, prompt=self.prompt, report=self.report),
+                 recovered)
+
+    def routes_page(self):
+        ttk.Label(self.content, text='Создайте ru-direct и ru-services для импорта в клиент. Готовые списки появятся в «Файлы и копии».',
+                  wraplength=625, style='Muted.TLabel').pack(anchor='w', pady=(0, 12))
+        self.offline = tk.BooleanVar(value=False)
+        self.protect_nodes = tk.BooleanVar(value=bool(self.manifest))
+        ttk.Checkbutton(self.content, text='Использовать встроенный снимок', variable=self.offline).pack(anchor='w')
+        if self.manifest:
+            ttk.Checkbutton(self.content, text='Оставить адреса A и B в VPN', variable=self.protect_nodes).pack(anchor='w')
+        self.compare = None
+        self.compare_text = tk.StringVar(value='Сравнение с прежними списками отключено')
+        actions = self.row()
+        self.button(actions, 'Выбрать прежние списки', self.compare_folder)
+        self.button(actions, 'Сбросить сравнение', self.clear_compare)
+        ttk.Label(self.content, textvariable=self.compare_text, style='Muted.TLabel').pack(anchor='w')
+        self.button(self.row(), 'Сформировать оба списка', self.routes, 'Primary.TButton')
+
+    def compare_folder(self):
+        self.compare = self.choose(filedialog.askdirectory, title='Папка с двумя предыдущими JSON')
+        self.compare_text.set(str(self.compare))
+
+    def clear_compare(self):
+        self.compare = None
+        self.compare_text.set('Сравнение с прежними списками отключено')
+
+    def routes(self):
+        directory = self.choose(filedialog.askdirectory, title='Где создать папку с новыми списками')
+        output = directory / datetime.now().strftime('ru-lists-%Y%m%d-%H%M%S-%f')
+        hosts = [node['host'] for node in self.manifest['ssh']] if self.protect_nodes.get() else [None, None]
+        args = argparse.Namespace(output=output, offline=self.offline.get(), compare_with=self.compare,
+                                  entry=hosts[0], exit=hosts[1], vpn_only=[], report=self.report)
+        def build():
+            code = update_lists.generate(args)
+            if code == update_lists.ONLINE_SOURCE_FAILED:
+                self.ask_on_main(lambda: self.confirm('Источники недоступны',
+                                                      'Сформировать списки из встроенного снимка?'))
+                args.offline = True
+                code = update_lists.generate(args)
+            if code:
+                raise ValueError('Не удалось создать списки. Подробности в журнале.')
+            return output
+        def ready(path):
+            self.remember('list_folders', path)
+            self.message(f'Списки сохранены: {path}')
+        self.run('Генерация списков исключений', build, ready)
+
+    def log_page(self):
+        frame = ttk.Frame(self.content)
+        frame.pack(fill='both', expand=True)
+        self.journal = tk.Text(frame, background=SURFACE, foreground=TEXT, borderwidth=0,
+                               wrap='word', highlightcolor=BLUE, padx=10, pady=10)
+        scrollbar = ttk.Scrollbar(frame, command=self.journal.yview)
+        scrollbar.pack(side='right', fill='y')
+        self.journal.configure(yscrollcommand=scrollbar.set)
+        self.journal.pack(side='left', fill='both', expand=True)
+        self.journal.insert('end', '\n'.join(self.log) + '\n')
+        self.journal.see('end')
+        self.journal.configure(state='disabled')
+
+    def settings_page(self):
+        ttk.Label(self.content, text='Папка оператора', style='Muted.TLabel').pack(anchor='w')
+        ttk.Label(self.content, text=str(self.folder) if self.folder else 'Не выбрана', wraplength=600).pack(anchor='w')
+        actions = self.row()
+        self.button(actions, 'Открыть другую папку', self.open_operator)
+        self.button(actions, 'Новая установка', self.install)
+        ttk.Label(self.content, text='Настройки приложения', style='Muted.TLabel').pack(anchor='w', pady=(12, 0))
+        ttk.Label(self.content, text=str(self.prefs_path), wraplength=600).pack(anchor='w')
+
+
+def assert_operator(manifest):
+    if not isinstance(manifest, dict) or not isinstance(manifest.get('ssh'), list):
+        raise ValueError('Формат operator.json не распознан.')
+    nodes = manifest['ssh']
+    if (len(nodes) != 2 or any(not isinstance(node, dict) or not {'host', 'port'} <= node.keys() for node in nodes)
+            or [node.get('role') for node in nodes] != ['entry', 'exit']):
+        raise ValueError('В operator.json должны быть два узла: вход и выход.')
+    for node in nodes:
+        if (not isinstance(node['host'], str) or str(IPv4Address(node['host'])) != node['host']
+                or not isinstance(node['port'], int) or not 1 <= node['port'] <= 65535
+                or not panel.NAME.fullmatch(node.get('user', ''))):
+            raise ValueError('Проверьте адреса, SSH-порты и логины в operator.json.')
+    panel.panel_backends(manifest)
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--folder', type=Path)
+    parser.add_argument('--allow-private-endpoint', action='store_true', help='Allow local VM/LAN addresses for setup')
+    parser.add_argument('--smoke-file', type=Path, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    started = time.monotonic()
+    root = tk.Tk()
+    if args.smoke_file:
+        with tempfile.TemporaryDirectory(prefix='coldwire-gui-test-') as tmp:
+            home = Path(tmp)
+            operator = home / 'operator'
+            operator.mkdir()
+            nodes = [{'role': role, 'host': address, 'port': 22, 'user': 'root'}
+                     for role, address in (('entry', '192.0.2.1'), ('exit', '192.0.2.2'))]
+            write_private(operator / 'operator.json', json.dumps({'ssh': nodes}))
+            write_private(operator / 'devices.json', json.dumps({'phone': {'user': 'guest'}}))
+            write_private(operator / 'phone.vpn', 'test fixture')
+            app = Admin(root, home, operator)
+            for page, _ in PAGES:
+                app.show(page)
+                root.update()
+                if page == 'users' and app.users.get_children() != ('phone',):
+                    raise ValueError('The desktop panel could not open the fixture device')
+                if page == 'files' and operator / 'phone.vpn' not in app.files.values():
+                    raise ValueError('The desktop panel could not see the fixture profile')
+            rendered = round(time.monotonic() - started, 3)
+            backup = home / 'copy'
+            backup.mkdir()
+            copy_private(operator / 'phone.vpn', backup / 'phone.vpn')
+            output = home / 'lists'
+            messages = []
+            options = argparse.Namespace(output=output, offline=True, compare_with=None,
+                                         entry=None, exit=None, vpn_only=[], report=messages.append)
+            if update_lists.generate(options):
+                raise ValueError('The bundled route data did not generate both lists\n' + '\n'.join(messages))
+            lists = sorted(path.name for path in output.glob('*.json'))
+            if lists != sorted(name + '.amnezia.json' for name in update_lists.LIST_NAMES):
+                raise ValueError('The desktop package did not generate both lists')
+            args.smoke_file.write_text(json.dumps({'pages': len(PAGES), 'tk': tk.TkVersion,
+                                                  'seconds': rendered, 'lists': lists}))
+            root.destroy()
+        return 0
+    app = Admin(root, restore_backup.data_home(), args.folder, allow_private=args.allow_private_endpoint)
+    root.mainloop()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

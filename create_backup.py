@@ -42,7 +42,9 @@ PANEL_FILES = set(ENTRY_FILES + EXIT_FILES) | set('''
     COLDWIRE-Admin.cmd COLDWIRE-Admin.sh setup.sh setup.ps1 requirements-deploy.txt
     COLDWIRE-Lists.cmd COLDWIRE-Lists.sh update_lists.py
     LICENSE THIRD_PARTY_NOTICES.md README.md README.ru.md
-    coldwire_access.py deploy.py create_backup.py restore_backup.py exit_migration.py legacy_profiles.py
+    coldwire_access.py deploy.py create_backup.py restore_backup.py operator_lock.py exit_migration.py legacy_profiles.py
+    desktop_admin.py desktop_files.py desktop_icons.py
+    docs/desktop-admin.md docs/ru/desktop-admin.md
     docs/access-panel.md docs/ru/access-panel.md docs/lists.md docs/ru/lists.md
     docs/sources.md docs/ru/sources.md
     data/ru-networks.txt data/protected-vpn-networks.txt data/service-roots.txt data/service-addresses.txt
@@ -219,7 +221,7 @@ def encrypted_backup(parts, network, counts, captured, key):
     return recovery.MAGIC + nonce + AESGCM(key).encrypt(nonce, output.getvalue(), recovery.MAGIC)
 
 
-def create(folder, destination, portable, authorize):
+def create(folder, destination, portable, authorize, *, prompt=None):
     if not (folder / 'operator.json').is_file():
         raise ValueError('Select an installed COLDWIRE operator folder')
     root = recovery.data_home()
@@ -228,7 +230,7 @@ def create(folder, destination, portable, authorize):
         raise ValueError('Choose a backup folder outside the operator folder and key store')
     key = AESGCM.generate_key(bit_length=256)
     if portable or os.name != 'nt':
-        sealed, extension = recovery.seal_portable(key), '.key.cwkey'
+        sealed, extension = recovery.seal_portable(key, prompt=prompt), '.key.cwkey'
     else:
         sealed, extension = recovery.seal_dpapi(key, protect=True), '.key.dpapi'
         if recovery.seal_dpapi(sealed) != key:

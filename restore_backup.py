@@ -27,7 +27,10 @@ def data_home():
     if os.name == 'nt':
         return Path(os.environ['LOCALAPPDATA']) / 'COLDWIRE'
     home = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share')
-    return (home if home.is_absolute() else Path.home() / '.local/share') / 'coldwire'
+    legacy = (home if home.is_absolute() else Path.home() / '.local/share') / 'coldwire'
+    if sys.platform == 'darwin' and not os.environ.get('XDG_DATA_HOME') and not legacy.exists():
+        return Path.home() / 'Library/Application Support/COLDWIRE'
+    return legacy
 
 
 def seal_dpapi(blob, *, protect=False):
@@ -65,12 +68,16 @@ def password_key(password, salt):
     return Scrypt(salt=salt, length=32, n=2**17, r=8, p=1).derive(password.encode())
 
 
-def read_key(backup, path):
+def recovery_key_path(backup):
+    base = data_home() / 'backup-keys' / backup.stem
+    windows = base.with_name(base.name + '.key.dpapi')
+    portable = base.with_name(base.name + '.key.cwkey')
+    return portable if portable.is_file() or os.name != 'nt' else windows
+
+
+def read_key(backup, path, *, prompt=None):
     if path is None:
-        base = data_home() / 'backup-keys' / backup.stem
-        windows = base.with_name(base.name + '.key.dpapi')
-        portable = base.with_name(base.name + '.key.cwkey')
-        path = portable if portable.is_file() or os.name != 'nt' else windows
+        path = recovery_key_path(backup)
     with path.open('rb') as stream:
         blob = stream.read(4097)
     if not blob or len(blob) > 4096:
@@ -82,7 +89,7 @@ def read_key(backup, path):
         raise ValueError('Invalid portable recovery key')
     salt = blob[offset:offset+16]
     prefix = PORTABLE + salt
-    key = password_key(getpass('Recovery passphrase: '), salt)
+    key = password_key((prompt or getpass)('Recovery passphrase: '), salt)
     return decrypt(key, blob[len(prefix):len(prefix)+12], blob[len(prefix)+12:], prefix)
 
 
@@ -131,28 +138,33 @@ def output_folder(path):
     path = path.parent.resolve(strict=True) / path.name
     path.mkdir(mode=0o700)
     try:
-        if os.name == 'nt':
-            script = (
-                "$ErrorActionPreference='Stop'; "
-                "$acl=[Security.AccessControl.DirectorySecurity]::new(); "
-                "$acl.SetAccessRuleProtection($true,$false); "
-                "$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User; "
-                "$rule=[Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl',"
-                "'ContainerInherit,ObjectInherit','None','Allow'); "
-                "$acl.AddAccessRule($rule); "
-                "[IO.Directory]::SetAccessControl($env:CW_RECOVERY_DESTINATION,$acl)"
-            )
-            try:
-                subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
-                               env=dict(os.environ, CW_RECOVERY_DESTINATION=str(path)),
-                               capture_output=True, check=True, timeout=30)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-                raise ValueError('Could not restrict access to the recovery folder') from error
+        restrict_directory(path)
         yield path
     except BaseException:
         if path.resolve() == path:
             shutil.rmtree(path)
         raise
+
+
+def restrict_directory(path):
+    if os.name != 'nt':
+        return
+    script = (
+        "$ErrorActionPreference='Stop'; "
+        "$acl=[Security.AccessControl.DirectorySecurity]::new(); "
+        "$acl.SetAccessRuleProtection($true,$false); "
+        "$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User; "
+        "$rule=[Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl',"
+        "'ContainerInherit,ObjectInherit','None','Allow'); "
+        "$acl.AddAccessRule($rule); "
+        "[IO.Directory]::SetAccessControl($env:CW_RECOVERY_DESTINATION,$acl)"
+    )
+    try:
+        subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
+                       env=dict(os.environ, CW_RECOVERY_DESTINATION=str(path)), capture_output=True,
+                       check=True, timeout=30, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise ValueError('Could not restrict access to the private folder') from error
 
 
 def operator_members(archive):
@@ -205,11 +217,12 @@ def export_nodes(metadata, parts, destination):
         write_new(folder / Path(__file__).name, Path(__file__).read_bytes())
 
 
-def seal_portable(key):
+def seal_portable(key, *, prompt=None):
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-    password = getpass('New recovery passphrase (at least 16 characters): ')
-    if len(password) < 16 or password != getpass('Repeat recovery passphrase: '):
+    ask = prompt or getpass
+    password = ask('New recovery passphrase (at least 16 characters): ')
+    if len(password) < 16 or password != ask('Repeat recovery passphrase: '):
         raise ValueError('The passphrase is too short or the entries differ')
     salt, nonce = os.urandom(16), os.urandom(12)
     header = PORTABLE + salt
@@ -217,17 +230,17 @@ def seal_portable(key):
     return header + nonce + ciphertext
 
 
-def portable_key(path, key):
-    write_new(path, seal_portable(key))
+def portable_key(path, key, *, prompt=None):
+    write_new(path, seal_portable(key, prompt=prompt))
 
 
-def recover(args):
-    key = read_key(args.backup, args.key)
+def recover(args, *, prompt=None, report=print):
+    key = read_key(args.backup, args.key, prompt=prompt)
     metadata, parts = read_backup(args.backup, key)
     if args.action == 'check':
-        print(f'Backup verified. Created {metadata["captured_utc"]}.')
+        report(f'Backup verified. Created {metadata["captured_utc"]}.')
         for name in PARTS:
-            print(f'{name} ({len(parts[name]):,} bytes)')
+            report(f'{name} ({len(parts[name]):,} bytes)')
     else:
         destination = args.to
         if args.action == 'operator':
@@ -235,8 +248,9 @@ def recover(args):
         elif args.action == 'export-nodes':
             export_nodes(metadata, parts, destination)
         else:
-            portable_key(destination, key)
-        print(f'Saved to {destination.expanduser().resolve()}')
+            portable_key(destination, key, prompt=prompt)
+        report(f'Saved to {destination.expanduser().resolve()}')
+    return metadata
 
 
 def linux_member(name):

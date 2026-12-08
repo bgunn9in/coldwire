@@ -224,7 +224,8 @@ class AccessPanelTests(unittest.TestCase):
         with patch.object(panel, 'admit'), patch.object(panel.shutil, 'which', return_value='ssh'):
             def invoke(args, cwd):
                 self.assertTrue(cwd.samefile(self.folder))
-                self.assertNotIn(' ', args[2])
+                self.assertTrue(Path(args[2]).is_absolute())
+                self.assertFalse(Path(args[2]).is_relative_to(self.folder))
                 self.assertIn('IdentityFile ssh', (cwd / args[2]).read_text())
                 self.assertIn('UserKnownHostsFile known_hosts', (cwd / args[2]).read_text())
                 self.assertEqual(args[3:], ['-J', 'entry', 'exit'])
