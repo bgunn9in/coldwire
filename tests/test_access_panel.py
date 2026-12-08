@@ -239,7 +239,7 @@ class AccessPanelTests(unittest.TestCase):
             panel.panel(args)
         replacement = replace.call_args.args[0]
         self.assertEqual((replacement.node, replacement.to), ('exit', output))
-        self.assertEqual(args.folder, output)
+        self.assertTrue(args.folder.samefile(output))
 
     def test_console_copy_and_delete_keeps_device_registry(self):
         output = self.folder / 'exports'
