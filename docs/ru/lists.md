@@ -23,7 +23,7 @@
 
 Установите Python 3.10 или новее. Для запуска меню панели на Ubuntu и Debian также нужен пакет `python3-venv`. Откройте **12 Update split-tunneling lists**. Выберите **1** для загрузки свежих данных или **2** для работы со снимками из комплекта. Пункт доступен до настройки серверов.
 
-Для отдельного запуска скачайте и распакуйте `COLDWIRE-RU-Lists.zip`. На Windows откройте `COLDWIRE-Lists.cmd`. На Linux откройте терминал в папке с файлами и выполните `bash COLDWIRE-Lists.sh`. [Релизы на GitHub](https://github.com/bgunn9in/coldwire/releases/latest)
+Для отдельного запуска скачайте и распакуйте `COLDWIRE-RU-Lists.zip`. На Windows откройте `COLDWIRE-Lists.cmd`. На Linux откройте терминал в папке с файлами и выполните `bash COLDWIRE-Lists.sh`. [Релизы на GitHub](https://github.com/bgunn9in/coldwire/releases)
 
 Генератор загружает свежие данные, сохраняет оба JSON в новой папке с датой и временем внутри `generated/` и печатает её путь. Чтобы указать свою папку, добавьте `--output`. С параметром `--offline` генератор воспроизводит файлы релиза из снимков в `data/`.
 

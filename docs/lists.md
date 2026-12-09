@@ -23,7 +23,7 @@ The GitHub Actions workflow **Refresh Russian site lists for COLDWIRE** runs wee
 
 Install Python 3.10 or newer. For the interactive panel on Ubuntu or Debian, install `python3-venv` too. Open the panel and choose **12 Update split-tunneling lists**. Use **1** for current data or **2** for the bundled snapshots. You can do this before you set up your servers.
 
-To run the generator on its own, download `COLDWIRE-RU-Lists.zip` and extract it. On Windows, open `COLDWIRE-Lists.cmd`. On Linux, open a terminal in the extracted folder and run `bash COLDWIRE-Lists.sh`. [GitHub Releases](https://github.com/bgunn9in/coldwire/releases/latest)
+To run the generator on its own, download `COLDWIRE-RU-Lists.zip` and extract it. On Windows, open `COLDWIRE-Lists.cmd`. On Linux, open a terminal in the extracted folder and run `bash COLDWIRE-Lists.sh`. [GitHub Releases](https://github.com/bgunn9in/coldwire/releases)
 
 The generator fetches current data, writes both JSON files to a new timestamped folder under `generated/` and prints the path. Add `--output` to choose a new folder. With `--offline`, the generator uses the snapshots in `data/` and reproduces the bundled files.
 
