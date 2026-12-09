@@ -23,7 +23,7 @@ The installer picks an available SSH port in that TCP range on each node. It clo
 
 On the computer you use for administration, install standard CPython 3.10 or newer and the OpenSSH client. On Ubuntu and Debian the packages are `python3`, `python3-venv` and `openssh-client`.
 
-Download and extract `COLDWIRE-Access-Panel.zip`, or clone the repository to use `main`. The release ZIP bundles the Linux SPA server binary. For a new installation from source, install Go on the operator computer so the panel can build that binary. [Panel releases](https://github.com/bgunn9in/coldwire/releases/latest)
+Download and extract `COLDWIRE-Access-Panel.zip`, or clone the repository to use `main`. The release ZIP bundles the Linux SPA server binary. For a new installation from source, install Go on the operator computer so the panel can build that binary. [Panel releases](https://github.com/bgunn9in/coldwire/releases)
 
 On Windows, double-click `COLDWIRE-Admin.cmd` in the extracted folder. The launcher looks for an installation in that folder first, then in `%LOCALAPPDATA%\COLDWIRE\access-panel`. If both locations are empty, the panel offers **Install COLDWIRE**.
 
