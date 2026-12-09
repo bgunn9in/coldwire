@@ -28,11 +28,24 @@ To manage an existing installation, click **Открыть папку опера
 
 For older installations with pilot SPA and a Docker exit, use **Перенести B на systemd**. Once it starts, verify SSH and an existing VPN profile within ten minutes. Use **Подтвердить** after those checks or **Откатить** to restore the previous configuration. New installations use native AmneziaWG on B.
 
-## Check ports on A and B
+## Check external access to A and B
 
-Open **Узлы A и B** and choose **Проверить порты…**. The panel checks the saved SSH ports and any additional TCP ports you enter. It connects from your computer using the current network and any existing SPA lease. A timeout is shown as **Нет ответа**.
+Open **Узлы A и B → Внешний доступ → Новая проверка…**. Enter the SSH details and host key fingerprint of a separate, trusted Linux machine. The machine needs Python 3, iproute2, SSH TCP forwarding and root or sudo for the AmneziaWG probe. Use a public IPv4 that is routed directly to A and B and differs from the operator’s address. COLDWIRE checks the route and the address that A sees before using the observer.
 
-The results also show the addresses of TCP and UDP sockets on each node. The panel reads B through A over SSH. A's AmneziaWG forwarding comes from the active relay rules and may have no listening socket on A. The UDP rows describe sockets and forwarding rules. The TCP result column applies to the selected TCP ports.
+Use a dedicated COLDWIRE AmneziaWG 3.1 device profile already registered for this pair. The observer temporarily receives the test device’s private AmneziaWG key as part of the probe configuration. The operator’s SPA and SSH private keys stay on the operator computer. If B recorded a handshake for the test peer in the last three minutes, or if the panel cannot read the peer’s state, it skips the handshake checks and marks the report incomplete.
+
+The observer can use a compatible kernel module and system `awg` tool. On a clean amd64 Linux observer, you can also install the tools from the console release. Copy its `dist/awg-native-linux-amd64.tar.gz` and matching checksum file to the observer and run these commands from that directory.
+
+```bash
+sha256sum -c awg-native-linux-amd64.sha256 &&
+tar -xf awg-native-linux-amd64.tar.gz awg amneziawg-go &&
+sudo install -d /usr/local/libexec/awg-relay-kit &&
+sudo install -m 755 awg amneziawg-go /usr/local/libexec/awg-relay-kit/
+```
+
+The report compares fresh connections with no lease, a client lease and an administrative lease. COLDWIRE waits for the observer’s previous lease to expire before checking the next role. B’s direct SSH and AmneziaWG checks are separate from administration through A. **Все TCP-порты без SPA** expands the first pass to the full TCP range. The two SPA passes then check the selected and discovered service ports.
+
+**Нет ответа** records a timeout. UDP entries for other sockets show the local configuration, and the AmneziaWG entries show whether a real handshake succeeded. If the panel finds a public IPv6 address, it marks the report incomplete because this comparison covers IPv4. **Локальная проверка…** runs the original TCP check from the operator computer, where an existing SPA lease can affect the result.
 
 ## Replace A or B
 
@@ -66,6 +79,8 @@ In **Маршруты**, choose the output folder and generate both `ru-direct` 
 In Ubuntu 22.04 VMs with one vCPU and 1 GiB of RAM, we replaced B from the console and A from the desktop panel. The existing `.vpn` worked after the B switch. The updated profile connected through the new A and carried TCP traffic through the new exit. A rollback timer and a reboot each restored the previous relay configuration and SSH access in separate tests.
 
 The test ran on three Ubuntu 22.04 VMs with one vCPU and 1 GiB of RAM each. The app installed A and B from the operator VM, verified their SSH fingerprints and saved a status report. A newly issued `.vpn` completed an AmneziaWG handshake through A using SPA. After revocation, the test checked that the AWG peers were gone on B and their SPA keys were gone on A.
+
+The external access test used a fourth Ubuntu 22.04 VM on a separate IPv4 address. It detected a deliberately exposed TCP listener on each node. A accepted SSH after administrative SPA and completed an AmneziaWG handshake after client SPA. B’s direct SSH and AmneziaWG probes received no response, while SSH through A worked in the administrative phase. The panel waited for a prior lease to expire without clearing it.
 
 The run also covered importing a registered peer, copying and deleting profile files, rejecting a malformed import and preserving an existing file during an export conflict. The app made an encrypted backup, saved a portable recovery key and reopened the restored operator folder. Both SSH connections worked with the restored keys. The test unpacked the node archives into prepared offline directories and verified their checksums.
 

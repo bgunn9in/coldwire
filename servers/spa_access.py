@@ -47,20 +47,29 @@ def verify(data, keys):
     return key, fields
 
 
-def request(host, port, key):
+def exchange_spa(exchange, key, *, grant=True):
     keys = {key_id(key): key}
+    nonce = secrets.token_bytes(16)
+    challenge = verify(exchange(packet(DISCOVER, key, int(time.time()), nonce)), keys)
+    if challenge is None or challenge[1][0] != CHALLENGE or challenge[1][3] != nonce:
+        raise ValueError('Invalid SPA address challenge')
+    _, _, stamp, _, address, cookie = challenge[1]
+    if grant and not hmac.compare_digest(exchange(packet(AUTHORIZE, key, stamp, nonce, address, cookie)),
+                                         packet(GRANTED, key, stamp, nonce, address, cookie)):
+        raise ValueError('Invalid SPA confirmation')
+    return str(ipaddress.IPv4Address(address))
+
+
+def request(host, port, key):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.settimeout(2)
         client.connect((str(ipaddress.IPv4Address(host)), port))
-        nonce = secrets.token_bytes(16)
-        client.send(packet(DISCOVER, key, int(time.time()), nonce))
-        challenge = verify(client.recv(SIZE + 1), keys)
-        if challenge is None or challenge[1][0] != CHALLENGE or challenge[1][3] != nonce:
-            raise ValueError('Invalid SPA address challenge')
-        _, _, stamp, _, address, cookie = challenge[1]
-        client.send(packet(AUTHORIZE, key, stamp, nonce, address, cookie))
-        if not hmac.compare_digest(client.recv(SIZE + 1), packet(GRANTED, key, stamp, nonce, address, cookie)):
-            raise ValueError('Invalid SPA confirmation')
+
+        def exchange(frame):
+            client.send(frame)
+            return client.recv(SIZE + 1)
+
+        exchange_spa(exchange, key)
 
 
 def firewall(role, iface, ssh_port, awg_port, peer, spa_port, retain_ssh=False):

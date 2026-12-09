@@ -43,7 +43,7 @@ PANEL_FILES = set(ENTRY_FILES + EXIT_FILES) | set('''
     COLDWIRE-Lists.cmd COLDWIRE-Lists.sh update_lists.py
     LICENSE THIRD_PARTY_NOTICES.md README.md README.ru.md
     coldwire_access.py deploy.py create_backup.py restore_backup.py operator_lock.py exit_migration.py legacy_profiles.py node_replacement.py
-    desktop_admin.py desktop_files.py desktop_icons.py desktop_theme.py desktop_tooltips.py
+    desktop_admin.py desktop_files.py desktop_icons.py desktop_theme.py desktop_tooltips.py external_access.py external_probe.py
     docs/desktop-admin.md docs/ru/desktop-admin.md
     docs/access-panel.md docs/ru/access-panel.md docs/lists.md docs/ru/lists.md
     docs/sources.md docs/ru/sources.md

@@ -95,6 +95,8 @@ Select **19 Check ports on A and B**. The panel checks the saved SSH ports. Ente
 
 The TCP results show what this computer could reach before requesting a new SPA lease. An existing lease may affect the result. The panel lists listening TCP and UDP sockets over SSH, reaching B through A. On A it also reads the active UDP forwarding rules. UDP entries describe the current configuration.
 
+Use the desktop panel to compare guest, client SPA and administrative SPA access from an independent Linux machine. [External access check](desktop-admin.md#check-external-access-to-a-and-b)
+
 ### Replace A or B
 
 Use **18 Replace A or B** with a pair set up using the native COLDWIRE installer. Use a clean amd64 replacement with a different IPv4 and make sure both current nodes are reachable. If you plan to replace both nodes, open the operator folder created during the first replacement before starting the second.

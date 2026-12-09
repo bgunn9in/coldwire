@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -68,6 +68,8 @@ PORT_ERRORS = {
     'entry_required': 'Для просмотра сокетов B нужен доступ по SSH через A.',
     'exit_ssh': 'Не удалось подключиться к B по SSH через A.',
 }
+ACCESS_NODES = {'entry': 'Вход A', 'exit': 'Выход B'}
+ACCESS_ROLES = {'guest': 'Без SPA', 'device': 'Клиент. SPA', 'admin': 'Админ. SPA'}
 
 
 class Canceled(Exception):
@@ -136,13 +138,18 @@ class Admin:
         self.running, self.page = False, 'nodes'
         self.status_rows, self.records, self.manifest = {}, {}, {}
         self.files, self.log = {}, []
+        self.access_view = self.access_setup = False
+        self.access_mode = 'external'
+        self.access_report = self.access_local = self.access_cancel = None
         self.tips = Tooltips(root)
         self.prefs_path = home / 'desktop.json'
         self.prefs = {'backup_folders': [], 'list_folders': [], 'export_files': []}
         self.folder = folder
         root.title('COLDWIRE Admin')
-        root.geometry('1100x720')
-        root.minsize(890, 600)
+        width = min(1100, root.winfo_screenwidth() - 48)
+        height = min(720, root.winfo_screenheight() - 96)
+        root.geometry(f'{width}x{height}')
+        root.minsize(min(890, width), min(600, height))
         root.protocol('WM_DELETE_WINDOW', self.close)
         self.dark = system_dark()
         self.palette = DARK if self.dark else LIGHT
@@ -153,6 +160,17 @@ class Admin:
         self.theme()
         self.notice = tk.StringVar(value='Готово')
         self.context = tk.StringVar(value='')
+        self.access_stage = tk.StringVar()
+        self.access_node = tk.StringVar(value='entry')
+        self.access_role = tk.StringVar(value='guest')
+        self.access_only_unexpected = tk.BooleanVar()
+        self.access_full_tcp = tk.BooleanVar()
+        self.access_inputs = {
+            key: tk.StringVar(value=value) for key, value in (
+                ('observer_address', ''), ('observer_user', 'root'), ('observer_fingerprint', ''),
+                ('observer_key', ''), ('client_profile', ''), ('tcp_ports', ''),
+            )
+        }
         self.install_started = None
         self.build()
         try:
@@ -190,6 +208,8 @@ class Admin:
         style.configure('Surface.Muted.TLabel', background=c.surface)
         style.configure('Title.TLabel', font=('TkDefaultFont', 19, 'bold'))
         style.configure('Status.TLabel', background=c.surface, foreground=c.green)
+        style.configure('Warning.TLabel', foreground=c.amber)
+        style.configure('Alert.TLabel', foreground=c.red)
         style.configure('Install.Horizontal.TProgressbar', background=c.highlight, troughcolor=c.edge,
                         bordercolor=c.edge, lightcolor=c.highlight, darkcolor=c.highlight)
         style.configure('TNotebook', background=c.canvas, bordercolor=c.edge)
@@ -215,10 +235,22 @@ class Admin:
         style.map('TCheckbutton', background=[('disabled', c.canvas), ('pressed', c.edge), ('active', c.hover)],
                   indicatorbackground=[('disabled', c.hover), ('selected', c.highlight), ('active', c.hover)],
                   indicatorforeground=[('disabled', c.muted)], foreground=[('disabled', c.muted)])
+        style.configure('TRadiobutton', background=c.canvas, foreground=c.text, padding=(5, 4),
+                        indicatorbackground=c.surface, indicatorforeground=ON_HIGHLIGHT,
+                        upperbordercolor=c.edge, lowerbordercolor=c.edge, focuscolor=c.blue)
+        style.map('TRadiobutton', background=[('disabled', c.canvas), ('active', c.hover)],
+                  indicatorbackground=[('selected', c.highlight), ('active', c.hover)])
         style.configure('TEntry', fieldbackground=c.surface, insertcolor=c.text, bordercolor=c.edge,
                         lightcolor=c.edge, selectbackground=c.highlight, selectforeground=ON_HIGHLIGHT)
         style.map('TEntry', bordercolor=[('focus', c.blue)], lightcolor=[('focus', c.blue)],
                   fieldbackground=[('disabled', c.canvas), ('readonly', c.hover)])
+        style.configure('TCombobox', fieldbackground=c.surface, arrowcolor=c.text,
+                        selectbackground=c.highlight, selectforeground=ON_HIGHLIGHT)
+        style.map('TCombobox', fieldbackground=[('readonly', c.surface)])
+        self.root.option_add('*TCombobox*Listbox.background', c.surface)
+        self.root.option_add('*TCombobox*Listbox.foreground', c.text)
+        self.root.option_add('*TCombobox*Listbox.selectBackground', c.highlight)
+        self.root.option_add('*TCombobox*Listbox.selectForeground', ON_HIGHLIGHT)
         style.configure('Treeview', background=c.surface, fieldbackground=c.surface, bordercolor=c.edge,
                         lightcolor=c.edge, focuscolor=c.blue, focussolid=True, rowheight=32)
         style.configure('Treeview.Heading', background=c.hover, foreground=c.muted,
@@ -233,7 +265,7 @@ class Admin:
 
     def repaint(self, widget):
         c = self.palette
-        if isinstance(widget, (tk.Tk, tk.Toplevel, tk.Frame)):
+        if isinstance(widget, (tk.Tk, tk.Toplevel, tk.Frame, tk.Canvas)):
             widget.configure(bg=c.canvas)
             if isinstance(widget, (tk.Tk, tk.Toplevel)):
                 native_title_bar(widget, self.dark)
@@ -394,7 +426,8 @@ class Admin:
             tint(self.icons[name], name, 2, DARK.ink if current else self.palette.ink)
         for child in self.content.winfo_children():
             child.destroy()
-        ttk.Label(self.content, text=dict(PAGES)[page], style='Title.TLabel').pack(anchor='w', pady=(0, 10))
+        title = 'Внешний доступ' if page == 'nodes' and self.access_view else dict(PAGES)[page]
+        ttk.Label(self.content, text=title, style='Title.TLabel').pack(anchor='w', pady=(0, 10))
         getattr(self, page + '_page')()
 
     def button(self, row, label, command, style='TButton', picture=None, enabled=True, *, hint):
@@ -518,6 +551,15 @@ class Admin:
                 if kind == 'install':
                     self.show_install_progress(*value)
                     continue
+                if kind == 'access_progress':
+                    if self.access_cancel is not None and not self.access_cancel.is_set():
+                        self.access_stage.set(value)
+                    self.record(value)
+                    continue
+                if kind == 'access_finished':
+                    self.access_cancel = None
+                    self.access_stage.set('')
+                    continue
                 if kind == 'theme':
                     self.apply_theme(value)
                     self.root.after(3000, self.poll_theme)
@@ -569,11 +611,14 @@ class Admin:
             self.button(actions, 'Открыть папку оператора', self.open_operator,
                         hint='Открыть уже настроенную установку. Выберите папку с файлом operator.json.')
             return
+        if self.access_view:
+            self.access_page()
+            return
         actions = self.row()
         self.button(actions, 'Проверить узлы', self.refresh_status, 'Primary.TButton',
                     hint='Обновить состояние SSH и брандмауэра на A и B.')
-        self.button(actions, 'Проверить порты…', self.check_ports,
-                    hint='Посмотреть сокеты и UDP-проброс на узлах. Проверить доступность выбранных TCP-портов.')
+        self.button(actions, 'Внешний доступ…', self.open_access,
+                    hint='Сравнить внешнюю доступность портов A и B при разных допусках SPA.')
         self.button(actions, 'SSH на A', lambda: self.ssh('entry'),
                     hint='Открыть терминал на входном узле A с ключом оператора.')
         self.button(actions, 'SSH на B', lambda: self.ssh('exit'),
@@ -614,6 +659,10 @@ class Admin:
             raise ValueError('В выбранной папке отсутствует operator.json.')
         assert_operator(json.loads((folder / 'operator.json').read_text(encoding='utf-8')))
         self.folder, self.status_rows = folder, {}
+        self.access_view = self.access_setup = False
+        self.access_report = self.access_local = None
+        self.access_mode = 'external'
+        self.access_inputs['client_profile'].set('')
         self.write_prefs()
         self.show('nodes')
 
@@ -656,8 +705,217 @@ class Admin:
         self.run('Проверка узлов', lambda: panel.inspect_status(args),
                  lambda rows: self.status_rows.update((row['role'], row) for row in rows))
 
+    def open_access(self):
+        self.access_view = True
+        self.show('nodes')
+
+    def access_page(self):
+        actions = self.row()
+        def back():
+            self.access_view = self.access_setup = False
+            self.show('nodes')
+        self.button(actions, 'К узлам', back, hint='Вернуться к настройкам A и B.')
+        if self.access_cancel is not None:
+            cancel = ttk.Button(actions, text='Отменить', style='Danger.TButton', command=self.cancel_access)
+            self.tips.attach(cancel, 'Остановить новые пробы и показать собранные результаты.')
+            cancel.pack(side='left', pady=4)
+            if self.access_cancel.is_set():
+                cancel.state(['disabled'])
+            ttk.Label(self.content, textvariable=self.access_stage, style='Muted.TLabel',
+                      wraplength=500).pack(fill='x', pady=(8, 0))
+            return
+        if self.access_setup:
+            self.button(actions, 'Начать проверку', self.start_access, 'Primary.TButton',
+                        hint='Запустить внешние пробы для пары из текущей папки оператора.')
+            self.button(actions, 'Назад', self.close_access_options, hint='Вернуться к предыдущему отчёту.')
+            self.access_options()
+            return
+        report = self.access_report
+        local = self.access_mode == 'local'
+        if local and report:
+            self.button(actions, 'Снаружи', lambda: self.show_access_report('external'), 'Primary.TButton',
+                        hint='Показать последний отчёт с независимой внешней точки.')
+        else:
+            self.button(actions, 'Снаружи…', self.configure_access, 'Primary.TButton',
+                        hint='Проверить A и B с независимого Linux-узла до и после допуска SPA.')
+        if not local and self.access_local:
+            self.button(actions, 'Локально', lambda: self.show_access_report('local'),
+                        hint='Показать последний отчёт с этого компьютера.')
+        else:
+            self.button(actions, 'Повторить…' if local else 'Локально…', self.check_ports,
+                        hint='Проверить выбранные TCP-порты с этого компьютера и прочитать сокеты узлов.')
+        if report is None and self.access_local is None:
+            ttk.Label(self.content, text='Чтобы проверить доступ извне, укажите независимый Linux-узел '
+                      'и отдельный тестовый профиль COLDWIRE.', style='Muted.TLabel',
+                      wraplength=500).pack(anchor='w', pady=(8, 0))
+            return
+        if local:
+            summary, style = 'Проверка с этого компьютера', 'TLabel'
+            self.access_report_context = 'На доступ может влиять действующий допуск SPA.'
+        else:
+            unexpected = len(report['unexpected'])
+            if unexpected:
+                summary, style = f'Неожиданный доступ · {unexpected}', 'Alert.TLabel'
+                if report['partial']:
+                    summary += ' · проверка неполная'
+            elif report['partial'] or not any(node['rows'] for node in report['nodes'].values()):
+                summary, style = 'Проверка неполная', 'Warning.TLabel'
+            else:
+                summary, style = 'В проверенной выборке всё ожидаемо', 'TLabel'
+            self.access_report_context = ' · '.join(part for part in (report.get('source'), report.get('checked')) if part)
+        ttk.Label(self.content, text=summary, style=style).pack(anchor='w', pady=(2, 0))
+        nodes = self.row()
+        for value, name in ACCESS_NODES.items():
+            selector = ttk.Radiobutton(nodes, text=name[-1], value=value, variable=self.access_node,
+                                       command=self.draw_access_rows)
+            self.tips.attach(selector, name)
+            selector.pack(side='left')
+        if not local:
+            modes = tuple(ACCESS_ROLES)
+            roles = ttk.Combobox(nodes, state='readonly', values=tuple(ACCESS_ROLES.values()), width=12)
+            roles.current(modes.index(self.access_role.get()))
+            self.tips.attach(roles, 'Без допуска, клиентский SPA или административный SPA.')
+            def choose_role(_):
+                self.access_role.set(modes[roles.current()])
+                self.draw_access_rows()
+            roles.bind('<<ComboboxSelected>>', choose_role)
+            roles.pack(side='left', padx=4)
+            filtered = ttk.Checkbutton(nodes, text='Отклонения', variable=self.access_only_unexpected,
+                                       command=self.draw_access_rows)
+            self.tips.attach(filtered, 'Показать порты с отклонением хотя бы в одном режиме допуска.')
+            filtered.pack(side='left')
+        self.access_caption = ttk.Label(self.content, style='Muted.TLabel')
+        self.access_caption.pack(fill='x')
+        self.access_caption.bind('<Configure>', lambda event: event.widget.configure(wraplength=event.width))
+        detail = ttk.Frame(self.content)
+        detail.pack(side='bottom', fill='x', pady=(5, 0))
+        self.access_details = tk.Text(detail, height=2, width=1, wrap='word', borderwidth=0, padx=6, pady=4)
+        scrollbar = ttk.Scrollbar(detail, command=self.access_details.yview)
+        self.access_details.configure(yscrollcommand=scrollbar.set)
+        self.access_details.pack(side='left', fill='both', expand=True)
+        scrollbar.pack(side='right', fill='y')
+        self.repaint(self.access_details)
+        self.access_table = self.table(
+            (('port', 'Порт', 92), ('service', 'Служба', 145), ('state', 'Доступ', 195)),
+            'Выберите строку, чтобы увидеть подробности.')
+        self.access_table.configure(height=2)
+        self.access_table.bind('<<TreeviewSelect>>', lambda _: self.show_access_details())
+        self.draw_access_rows()
+
+    def configure_access(self):
+        self.access_setup = True
+        self.show('nodes')
+
+    def show_access_report(self, mode):
+        self.access_mode = mode
+        self.show('nodes')
+
+    def access_options(self):
+        body = ttk.Frame(self.content)
+        body.pack(fill='both', expand=True, pady=(5, 0))
+        canvas = tk.Canvas(body, borderwidth=0, highlightthickness=0, background=self.palette.canvas)
+        scrollbar = ttk.Scrollbar(body, orient='vertical', command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side='right', fill='y')
+        canvas.pack(side='left', fill='both', expand=True)
+        fields = ttk.Frame(canvas, padding=(0, 0, 8, 0))
+        area = canvas.create_window((0, 0), window=fields, anchor='nw')
+        hint = ttk.Label(fields, text='Выберите доверенный независимый Linux-узел и заранее выпущенный '
+                         'тестовый профиль. Узел временно получит закрытый ключ AmneziaWG этого устройства.',
+                         style='Muted.TLabel')
+        hint.grid(row=0, columnspan=3, sticky='w', pady=(3, 5))
+        fields.bind('<Configure>', lambda _: canvas.configure(scrollregion=canvas.bbox(area)))
+
+        def resize(event):
+            canvas.itemconfigure(area, width=event.width)
+            hint.configure(wraplength=max(1, min(500, event.width - 8)))
+
+        def wheel(event):
+            up = event.num == 4 or event.delta > 0
+            canvas.yview_scroll(-1 if up else 1, 'units')
+            return 'break'
+
+        def focus(event):
+            widget = event.widget
+            top = widget.winfo_rooty() - canvas.winfo_rooty()
+            if top < 0 or top + widget.winfo_height() > canvas.winfo_height():
+                position = widget.winfo_rooty() - fields.winfo_rooty()
+                canvas.yview_moveto(position / max(1, fields.winfo_height()))
+
+        canvas.bind('<Configure>', resize)
+        fields.columnconfigure(1, weight=1)
+        for index, (key, label, tip) in enumerate((
+            ('observer_address', 'Внешний узел', 'IPv4[:порт SSH] независимого Linux-узла.'),
+            ('observer_user', 'Логин SSH', 'Учётная запись SSH на внешнем узле.'),
+            ('observer_fingerprint', 'Отпечаток SSH', 'Укажите точный SHA256 отпечаток ключа внешнего узла.'),
+            ('observer_key', 'Ключ SSH', 'Локальный закрытый SSH-ключ для внешнего узла.'),
+            ('client_profile', 'Тестовый профиль', 'Выберите отдельный выданный профиль COLDWIRE (.vpn).'),
+            ('tcp_ports', 'Другие TCP-порты', 'Через пробел или запятую. SSH-порты проверяются автоматически.'),
+        ), start=1):
+            ttk.Label(fields, text=label).grid(row=index, column=0, sticky='w', pady=3, padx=(0, 9))
+            entry = ttk.Entry(fields, width=25, textvariable=self.access_inputs[key])
+            self.tips.attach(entry, tip)
+            entry.grid(row=index, column=1, sticky='ew', pady=3)
+            if key in ('observer_key', 'client_profile'):
+                def pick(name=key, title=label):
+                    options = {'filetypes': VPN_FILES} if name == 'client_profile' else {}
+                    path = self.choose(filedialog.askopenfilename, title=title, **options)
+                    self.access_inputs[name].set(str(path))
+                button = ttk.Button(fields, text='Выбрать…', command=lambda action=pick: self.safe(action))
+                self.tips.attach(button, tip)
+                button.grid(row=index, column=2, padx=(6, 0))
+        full = ttk.Checkbutton(fields, text='Все TCP-порты без SPA', variable=self.access_full_tcp)
+        self.tips.attach(full, 'Проверка всех TCP-портов управляемых A и B с внешнего узла занимает больше времени.')
+        full.grid(columnspan=3, sticky='w', pady=(7, 0))
+        for widget in (canvas, fields, *fields.winfo_children()):
+            for event in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+                widget.bind(event, wheel, add='+')
+            if isinstance(widget, (ttk.Entry, ttk.Button, ttk.Checkbutton)):
+                widget.bind('<FocusIn>', focus, add='+')
+
+    def close_access_options(self):
+        self.access_setup = False
+        self.show('nodes')
+
+    def start_access(self):
+        options = {key: value.get().strip() for key, value in self.access_inputs.items()}
+        if any(not value for key, value in options.items() if key != 'tcp_ports'):
+            raise ValueError('Укажите SSH-доступ к внешнему узлу и тестовый профиль.')
+        for key in ('observer_key', 'client_profile'):
+            path = Path(options[key]).expanduser().absolute()
+            if not regular(path):
+                raise ValueError('Выберите существующие локальные файлы ключа и тестового профиля.')
+            options[key] = path
+        panel.diagnostic_ports(options['tcp_ports'])
+        cancel = Event()
+        options.update(full_tcp=self.access_full_tcp.get(), cancel=cancel, allow_private_endpoint=self.allow_private,
+                       progress=lambda message: self.events.put(('access_progress', message)))
+        args = self.operator_args(**options)
+        self.access_cancel, self.access_setup = cancel, False
+        self.access_stage.set('Подготовка внешней проверки…')
+
+        def scan():
+            try:
+                from external_access import inspect_external
+                return inspect_external(args)
+            finally:
+                self.events.put(('access_finished', None))
+
+        def ready(report):
+            self.access_report, self.access_mode = report, 'external'
+
+        self.run('Внешняя проверка портов', scan, ready)
+        self.show('nodes')
+
+    def cancel_access(self):
+        cancel = self.access_cancel
+        if cancel is not None and not cancel.is_set():
+            cancel.set()
+            self.access_stage.set('Завершение проверки…')
+            self.show('nodes')
+
     def check_ports(self):
-        values = self.form('Проверить порты', [
+        values = self.form('Локальная проверка', [
             ('tcp_ports', 'Дополнительные TCP-порты', '', False,
              'Введите до 16 номеров через пробел или запятую. SSH-порты A и B проверяются автоматически.'),
         ], 'Панель прочитает сокеты A и B по SSH и проверит TCP с этого компьютера.')
@@ -670,49 +928,64 @@ class Admin:
                 return None
 
         args = self.operator_args(tcp_ports=values['tcp_ports'], relay_password=relay_password)
-        self.run('Проверка портов A и B', lambda: panel.inspect_ports(args), self.show_ports)
+        def ready(results):
+            self.access_local, self.access_mode = results, 'local'
 
-    def show_ports(self, results):
-        if hasattr(self, 'ports_window') and self.ports_window.winfo_exists():
-            self.ports_window.destroy()
-        window = self.ports_window = tk.Toplevel(self.root)
-        window.title('Порты узлов A и B')
-        window.transient(self.root)
-        window.geometry('870x500')
-        window.minsize(750, 360)
-        window.bind('<Escape>', lambda _: window.destroy())
-        content = ttk.Frame(window, padding=14)
-        content.pack(fill='both', expand=True)
-        ttk.Label(content, text='TCP проверен с этого компьютера до запроса нового допуска SPA. '
-                  'Мог действовать прежний допуск. Для UDP показаны сокеты и правила проброса.',
-                  wraplength=680, style='Muted.TLabel').pack(anchor='w', pady=(0, 8))
-        tabs = ttk.Notebook(content)
-        tabs.pack(fill='both', expand=True)
-        for role, name in (('entry', 'Вход A'), ('exit', 'Выход B')):
-            result = results[role]
-            tab = ttk.Frame(tabs, padding=10)
-            tabs.add(tab, text=name)
-            ttk.Label(tab, text=f'{name} · {result["host"]}').pack(anchor='w')
-            message = PORT_ERRORS.get(result['error']) or ('Сокеты прочитаны по SSH через A.' if role == 'exit' else
-                                                           'Сокеты прочитаны по SSH.')
-            if role == 'entry' and result['forwards'] is None:
-                message += ' Активный UDP-проброс не удалось прочитать.'
-            ttk.Label(tab, text=message, wraplength=675, style='Muted.TLabel').pack(anchor='w', pady=4)
-            tree = self.table(
-                (('protocol', 'Протокол', 69), ('port', 'Порт', 69), ('socket', 'Адрес сокета или проброс', 295),
-                 ('tcp', 'TCP с этого компьютера', 220)),
-                'Сокет может слушать только на локальном адресе. Доступность из вашей сети указана отдельно.',
-                parent=tab)
+        self.run('Локальная проверка портов', lambda: panel.inspect_ports(args), ready)
+
+    def draw_access_rows(self):
+        node = self.access_node.get()
+        role = self.access_role.get()
+        tree = self.access_table
+        tree.delete(*tree.get_children())
+        self.access_row_details = {}
+        if self.access_mode == 'local':
+            result = self.access_local[node]
+            caption = [result['host']]
+            details = [PORT_ERRORS[result['error']]] if result['error'] else []
+            if node == 'entry' and result['forwards'] is None:
+                details.append('Активный UDP-проброс не удалось прочитать.')
+            details.append('TCP проверен с этого компьютера. Для UDP показаны сокеты и пробросы.')
             rows = list(result['sockets'] or ())
             for port, address, destination in result.get('forwards') or ():
-                rows.append(('udp', port, f'Проброс → {address}:{destination}'))
+                rows.append(('udp', port, f'Проброс к {address}:{destination}'))
             listening_tcp = {port for proto, port, _ in rows if proto == 'tcp'}
-            rows.extend(('tcp', port, '—') for port in result['tcp'] if port not in listening_tcp)
+            rows.extend(('tcp', port, '') for port in result['tcp'] if port not in listening_tcp)
             for protocol, port, address in sorted(rows):
                 state = result['tcp'].get(port) if protocol == 'tcp' else None
-                tree.insert('', 'end', values=(protocol.upper(), port, address, TCP_STATES.get(state, '—')))
-        ttk.Button(content, text='Закрыть', command=window.destroy).pack(anchor='e', pady=(8, 0))
-        self.repaint(window)
+                item = tree.insert('', 'end', values=(f'{protocol.upper()} {port}', address, TCP_STATES.get(state, '')))
+                self.access_row_details[item] = address
+        else:
+            report = self.access_report
+            result = report['nodes'].get(node, {})
+            caption = [report['ipv6'].get(node)]
+            counts = report.get('coverage', {}).get(node, {})
+            if role in counts:
+                caption.insert(0, f'TCP · {counts[role]}')
+            details = report['unexpected'] + report['partial']
+            if result.get('host'):
+                details = [result['host'], *details]
+            only_unexpected = self.access_only_unexpected.get()
+            for row in result.get('rows', ()):
+                if only_unexpected and not row['unexpected']:
+                    continue
+                item = tree.insert('', 'end', values=(row['port'], row['service'], row[role]))
+                self.access_row_details[item] = row['details']
+        self.access_caption.configure(text=' · '.join(value for value in caption if value))
+        self.access_notes = '\n'.join(filter(None, (*details, self.access_report_context)))
+        if not self.access_notes:
+            self.access_notes = 'Выберите порт, чтобы увидеть подробности.'
+        if not tree.get_children():
+            tree.insert('', 'end', values=('', '', 'Нет строк для выбранного фильтра'))
+        self.show_access_details()
+
+    def show_access_details(self):
+        selected = self.access_table.selection()
+        text = self.access_row_details.get(selected[0]) if selected else None
+        self.access_details.configure(state='normal')
+        self.access_details.delete('1.0', 'end')
+        self.access_details.insert('1.0', text or self.access_notes)
+        self.access_details.configure(state='disabled')
 
     def replace_node(self, role):
         entry = role == 'entry'
