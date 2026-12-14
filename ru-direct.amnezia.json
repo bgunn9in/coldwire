@@ -2544,6 +2544,10 @@
     "ip": "137.22.0.0/16"
   },
   {
+    "hostname": "direct-137-44-0-0-16.invalid",
+    "ip": "137.44.0.0/16"
+  },
+  {
     "hostname": "direct-138-16-0-0-16.invalid",
     "ip": "138.16.0.0/16"
   },
@@ -3960,28 +3964,16 @@
     "ip": "195.110.0.0/16"
   },
   {
-    "hostname": "direct-195-112-0-0-16.invalid",
-    "ip": "195.112.0.0/16"
+    "hostname": "direct-195-112-0-0-14.invalid",
+    "ip": "195.112.0.0/14"
   },
   {
-    "hostname": "direct-195-114-0-0-16.invalid",
-    "ip": "195.114.0.0/16"
+    "hostname": "direct-195-122-0-0-15.invalid",
+    "ip": "195.122.0.0/15"
   },
   {
-    "hostname": "direct-195-122-0-0-16.invalid",
-    "ip": "195.122.0.0/16"
-  },
-  {
-    "hostname": "direct-195-128-0-0-16.invalid",
-    "ip": "195.128.0.0/16"
-  },
-  {
-    "hostname": "direct-195-130-0-0-15.invalid",
-    "ip": "195.130.0.0/15"
-  },
-  {
-    "hostname": "direct-195-132-0-0-14.invalid",
-    "ip": "195.132.0.0/14"
+    "hostname": "direct-195-128-0-0-13.invalid",
+    "ip": "195.128.0.0/13"
   },
   {
     "hostname": "direct-195-136-0-0-14.invalid",
